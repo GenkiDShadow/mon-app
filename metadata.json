@@ -1,0 +1,6 @@
+{
+  "name": "Yami",
+  "description": "Messagerie cloud temps reel sombre et fluide inspiree de Telegram avec groupes, photos, reactions, reponses et contacts IA Gemini.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

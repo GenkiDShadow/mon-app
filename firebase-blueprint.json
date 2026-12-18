@@ -1,0 +1,418 @@
+{
+  "entities": {
+    "PrivateUser": {
+      "title": "PrivateUser",
+      "description": "Owner-only private user account record containing PII.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "email": { "type": "string" },
+        "displayName": { "type": "string" },
+        "firstName": { "type": "string" },
+        "lastName": { "type": "string" },
+        "phoneNumber": { "type": "string" },
+        "phoneVerified": { "type": "boolean" },
+        "photoUrl": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "createdAt", "updatedAt"]
+    },
+    "PhoneRegistryEntry": {
+      "title": "PhoneRegistryEntry",
+      "description": "Unique normalized E.164 phone lock mapping one phone number to one user account.",
+      "type": "object",
+      "properties": {
+        "phoneE164": { "type": "string" },
+        "uid": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["phoneE164", "uid", "createdAt", "updatedAt"]
+    },
+    "UserDirectoryEntry": {
+      "title": "UserDirectoryEntry",
+      "description": "Public discoverable profile for Yami directory, Sekai identity, presence, and confirmed friend list.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "displayName": { "type": "string" },
+        "firstName": { "type": "string" },
+        "lastName": { "type": "string" },
+        "searchName": { "type": "string" },
+        "handle": { "type": "string" },
+        "photoUrl": { "type": "string" },
+        "photoBase64": { "type": "string" },
+        "bio": { "type": "string" },
+        "statusText": { "type": "string" },
+        "discoverable": { "type": "boolean" },
+        "sekaiSetupCompleted": { "type": "boolean" },
+        "phoneVerified": { "type": "boolean" },
+        "isOnline": { "type": "boolean" },
+        "lastSeenMs": { "type": "integer" },
+        "showOnlineStatus": { "type": "boolean" },
+        "readReceiptsEnabled": { "type": "boolean" },
+        "friendUids": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "searchName", "handle", "discoverable", "createdAt", "updatedAt"]
+    },
+    "FriendRequest": {
+      "title": "FriendRequest",
+      "description": "Two-way friend invitation requiring recipient confirmation before becoming friends.",
+      "type": "object",
+      "properties": {
+        "fromUid": { "type": "string" },
+        "fromName": { "type": "string" },
+        "fromHandle": { "type": "string" },
+        "fromPhotoUrl": { "type": "string" },
+        "fromPhotoBase64": { "type": "string" },
+        "toUid": { "type": "string" },
+        "toName": { "type": "string" },
+        "toHandle": { "type": "string" },
+        "memberUids": { "type": "array" },
+        "status": { "type": "string", "enum": ["PENDING", "ACCEPTED", "DECLINED"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["fromUid", "fromName", "toUid", "memberUids", "status", "createdAt", "updatedAt"]
+    },
+    "StickerItem": {
+      "title": "StickerItem",
+      "description": "Custom cropped sticker stored in a user's personal sticker stock.",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string" },
+        "name": { "type": "string" },
+        "shape": { "type": "string", "enum": ["CIRCLE", "ROUNDED", "STAR", "HEART"] },
+        "imageBase64": { "type": "string" },
+        "sourceAuthorName": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerUid", "name", "shape", "imageBase64", "createdAt", "updatedAt"]
+    },
+    "Conversation": {
+      "title": "Conversation",
+      "description": "Unified conversation thread for direct chats, groups with admins/photo/invite code, and AI personas.",
+      "type": "object",
+      "properties": {
+        "type": { "type": "string", "enum": ["DIRECT", "GROUP", "AI"] },
+        "title": { "type": "string" },
+        "description": { "type": "string" },
+        "groupPhotoBase64": { "type": "string" },
+        "inviteCode": { "type": "string" },
+        "aiPersonaId": { "type": "string" },
+        "memberUids": { "type": "array" },
+        "adminUids": { "type": "array" },
+        "memberNames": { "type": "object" },
+        "memberPhotos": { "type": "object" },
+        "createdBy": { "type": "string" },
+        "lastMessageText": { "type": "string" },
+        "lastMessageSenderName": { "type": "string" },
+        "lastMessageSenderId": { "type": "string" },
+        "lastMessageAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["type", "title", "memberUids", "createdBy", "lastMessageText", "lastMessageSenderName", "lastMessageSenderId", "lastMessageAt", "createdAt", "updatedAt"]
+    },
+    "GroupInviteEntry": {
+      "title": "GroupInviteEntry",
+      "description": "Shareable group invite lookup mapped by unique inviteCode.",
+      "type": "object",
+      "properties": {
+        "inviteCode": { "type": "string" },
+        "conversationId": { "type": "string" },
+        "title": { "type": "string" },
+        "groupPhotoBase64": { "type": "string" },
+        "memberCount": { "type": "integer" },
+        "createdBy": { "type": "string" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["inviteCode", "conversationId", "title", "createdBy", "updatedAt"]
+    },
+    "ChatMessage": {
+      "title": "ChatMessage",
+      "description": "Chat message supporting media, voice notes, stickers, mentions, replies, reactions, and read receipts.",
+      "type": "object",
+      "properties": {
+        "conversationId": { "type": "string" },
+        "senderId": { "type": "string" },
+        "senderName": { "type": "string" },
+        "senderType": { "type": "string", "enum": ["USER", "AI"] },
+        "text": { "type": "string" },
+        "attachmentType": { "type": "string", "enum": ["NONE", "IMAGE", "VIDEO", "AUDIO", "STICKER"] },
+        "attachmentName": { "type": "string" },
+        "attachmentSizeBytes": { "type": "integer" },
+        "imageBase64": { "type": "string" },
+        "audioBase64": { "type": "string" },
+        "audioDurationMs": { "type": "integer" },
+        "videoThumbnailBase64": { "type": "string" },
+        "localMediaUri": { "type": "string" },
+        "stickerId": { "type": "string" },
+        "stickerBase64": { "type": "string" },
+        "mentionedUids": { "type": "array" },
+        "replyToMessageId": { "type": "string" },
+        "replyToPreview": { "type": "string" },
+        "replyToSenderName": { "type": "string" },
+        "reactions": { "type": "object" },
+        "readByUids": { "type": "array" },
+        "memberUids": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["conversationId", "senderId", "senderName", "senderType", "text", "memberUids", "createdAt", "updatedAt"]
+    },
+    "GroupGame": {
+      "title": "GroupGame",
+      "description": "Multiplayer mini-game session (Ludo, Chess, Undercover, Tic-Tac-Toe) synced across members and spectators.",
+      "type": "object",
+      "properties": {
+        "conversationId": { "type": "string" },
+        "gameType": { "type": "string", "enum": ["LUDO", "CHESS", "UNDERCOVER", "TIC_TAC_TOE", "TRUTH_OR_DARE"] },
+        "status": { "type": "string", "enum": ["LOBBY", "PLAYING", "FINISHED"] },
+        "hostUid": { "type": "string" },
+        "memberUids": { "type": "array" },
+        "playerUids": { "type": "array" },
+        "playerNames": { "type": "object" },
+        "currentTurnIndex": { "type": "integer" },
+        "stateJson": { "type": "string" },
+        "winnerName": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["conversationId", "gameType", "status", "hostUid", "memberUids", "playerUids", "currentTurnIndex", "stateJson", "createdAt", "updatedAt"]
+    },
+    "SekaiPost": {
+      "title": "SekaiPost",
+      "description": "Public Facebook-style post visible to all Yami users.",
+      "type": "object",
+      "properties": {
+        "authorUid": { "type": "string" },
+        "authorName": { "type": "string" },
+        "authorHandle": { "type": "string" },
+        "authorPhotoUrl": { "type": "string" },
+        "authorPhotoBase64": { "type": "string" },
+        "text": { "type": "string" },
+        "visibility": { "type": "string", "enum": ["PUBLIC"] },
+        "attachmentType": { "type": "string", "enum": ["NONE", "IMAGE", "VIDEO", "STICKER"] },
+        "attachmentName": { "type": "string" },
+        "attachmentSizeBytes": { "type": "integer" },
+        "imageBase64": { "type": "string" },
+        "videoThumbnailBase64": { "type": "string" },
+        "localMediaUri": { "type": "string" },
+        "videoChunkCount": { "type": "integer" },
+        "stickerId": { "type": "string" },
+        "stickerBase64": { "type": "string" },
+        "likedByUids": { "type": "array" },
+        "commentsCount": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["authorUid", "authorName", "authorHandle", "text", "visibility", "likedByUids", "commentsCount", "createdAt", "updatedAt"]
+    },
+    "SekaiVideoChunk": {
+      "title": "SekaiVideoChunk",
+      "description": "Ordered Base64 chunk for playable Sekai videos (<= 8 MB).",
+      "type": "object",
+      "properties": {
+        "postId": { "type": "string" },
+        "authorUid": { "type": "string" },
+        "index": { "type": "integer" },
+        "dataBase64": { "type": "string" },
+        "visibility": { "type": "string", "enum": ["PUBLIC"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["postId", "authorUid", "index", "dataBase64", "visibility", "createdAt"]
+    },
+    "SekaiComment": {
+      "title": "SekaiComment",
+      "description": "Comment or threaded reply on a public Sekai post, including @Yami IA replies.",
+      "type": "object",
+      "properties": {
+        "postId": { "type": "string" },
+        "authorUid": { "type": "string" },
+        "authorName": { "type": "string" },
+        "authorType": { "type": "string", "enum": ["USER", "AI"] },
+        "text": { "type": "string" },
+        "parentCommentId": { "type": "string" },
+        "replyToAuthorName": { "type": "string" },
+        "visibility": { "type": "string", "enum": ["PUBLIC"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["postId", "authorUid", "authorName", "authorType", "text", "visibility", "createdAt", "updatedAt"]
+    },
+    "FriendStatus": {
+      "title": "FriendStatus",
+      "description": "Friends-only ephemeral status story visible exclusively to allowedViewerUids.",
+      "type": "object",
+      "properties": {
+        "authorUid": { "type": "string" },
+        "authorName": { "type": "string" },
+        "authorHandle": { "type": "string" },
+        "authorPhotoUrl": { "type": "string" },
+        "authorPhotoBase64": { "type": "string" },
+        "text": { "type": "string" },
+        "backgroundHex": { "type": "string" },
+        "imageBase64": { "type": "string" },
+        "allowedViewerUids": { "type": "array" },
+        "viewerUids": { "type": "array" },
+        "expiresAtMs": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["authorUid", "authorName", "authorHandle", "text", "backgroundHex", "allowedViewerUids", "viewerUids", "expiresAtMs", "createdAt", "updatedAt"]
+    },
+    "CallSession": {
+      "title": "CallSession",
+      "description": "WebRTC call signaling session document for direct and group audio/video calls with participant mic state.",
+      "type": "object",
+      "properties": {
+        "callerUid": { "type": "string" },
+        "callerName": { "type": "string" },
+        "callerPhoto": { "type": "string" },
+        "calleeUid": { "type": "string" },
+        "calleeName": { "type": "string" },
+        "calleePhoto": { "type": "string" },
+        "conversationId": { "type": "string" },
+        "conversationTitle": { "type": "string" },
+        "isGroupCall": { "type": "boolean" },
+        "callType": { "type": "string", "enum": ["AUDIO", "VIDEO"] },
+        "status": { "type": "string", "enum": ["RINGING", "ACCEPTED", "ENDED", "DECLINED"] },
+        "offerSdp": { "type": "string" },
+        "answerSdp": { "type": "string" },
+        "memberUids": { "type": "array" },
+        "joinedUids": { "type": "array" },
+        "selfMutedUids": { "type": "array" },
+        "hostMutedUids": { "type": "array" },
+        "participantNames": { "type": "object" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["callerUid", "callerName", "calleeUid", "calleeName", "conversationId", "callType", "status", "memberUids", "createdAt", "updatedAt"]
+    },
+    "GroupCallMeshSignal": {
+      "title": "GroupCallMeshSignal",
+      "description": "Peer-to-peer WebRTC offer/answer/ICE signaling message inside a group call.",
+      "type": "object",
+      "properties": {
+        "fromUid": { "type": "string" },
+        "toUid": { "type": "string" },
+        "signalType": { "type": "string", "enum": ["OFFER", "ANSWER", "ICE"] },
+        "payload": { "type": "string" },
+        "sdpMid": { "type": "string" },
+        "sdpMLineIndex": { "type": "integer" },
+        "memberUids": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["fromUid", "toUid", "signalType", "payload", "memberUids", "createdAt"]
+    },
+    "IceCandidateRecord": {
+      "title": "IceCandidateRecord",
+      "description": "WebRTC ICE candidate for call signaling.",
+      "type": "object",
+      "properties": {
+        "sdpMid": { "type": "string" },
+        "sdpMLineIndex": { "type": "integer" },
+        "candidate": { "type": "string" },
+        "memberUids": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["sdpMid", "sdpMLineIndex", "candidate", "memberUids", "createdAt"]
+    },
+    "AppSuggestion": {
+      "title": "AppSuggestion",
+      "description": "User improvement suggestion for Yami that the creator (bbantangni@gmail.com) can select for AI prompt generation.",
+      "type": "object",
+      "properties": {
+        "authorUid": { "type": "string" },
+        "authorName": { "type": "string" },
+        "authorEmail": { "type": "string" },
+        "title": { "type": "string" },
+        "description": { "type": "string" },
+        "category": { "type": "string", "enum": ["FONCTIONNALITE", "DESIGN", "JEU", "PERFORMANCE", "AUTRE"] },
+        "selectedForUpdate": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["authorUid", "authorName", "title", "description", "category", "selectedForUpdate", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/PrivateUser" },
+      "description": "Private owner-only user record."
+    },
+    "/users/{userId}/stickers/{stickerId}": {
+      "schema": { "$ref": "#/entities/StickerItem" },
+      "description": "Personal sticker stock owned by userId."
+    },
+    "/phone_registry/{phoneKey}": {
+      "schema": { "$ref": "#/entities/PhoneRegistryEntry" },
+      "description": "One-to-one unique phone number lock."
+    },
+    "/user_directory/{userId}": {
+      "schema": { "$ref": "#/entities/UserDirectoryEntry" },
+      "description": "Discoverable non-PII profile, real presence, privacy flags, and friend list."
+    },
+    "/friend_requests/{requestId}": {
+      "schema": { "$ref": "#/entities/FriendRequest" },
+      "description": "Mutual friend invitations."
+    },
+    "/conversations/{conversationId}": {
+      "schema": { "$ref": "#/entities/Conversation" },
+      "description": "Direct, group, and AI conversations."
+    },
+    "/group_invites/{inviteCode}": {
+      "schema": { "$ref": "#/entities/GroupInviteEntry" },
+      "description": "Shareable group invite lookups."
+    },
+    "/conversations/{conversationId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/ChatMessage" },
+      "description": "Messages with media metadata, voice notes, stickers, mentions, replies, reactions, and read receipts."
+    },
+    "/conversations/{conversationId}/games/{gameId}": {
+      "schema": { "$ref": "#/entities/GroupGame" },
+      "description": "Multiplayer group mini-games."
+    },
+    "/sekai_posts/{postId}": {
+      "schema": { "$ref": "#/entities/SekaiPost" },
+      "description": "Public Sekai social feed."
+    },
+    "/sekai_posts/{postId}/comments/{commentId}": {
+      "schema": { "$ref": "#/entities/SekaiComment" },
+      "description": "Comments and replies on public Sekai posts."
+    },
+    "/sekai_posts/{postId}/video_chunks/{chunkId}": {
+      "schema": { "$ref": "#/entities/SekaiVideoChunk" },
+      "description": "Ordered MP4 Base64 chunks for cross-device Sekai video playback."
+    },
+    "/statuses/{statusId}": {
+      "schema": { "$ref": "#/entities/FriendStatus" },
+      "description": "Private 24h statuses visible strictly to friends."
+    },
+    "/calls/{callId}": {
+      "schema": { "$ref": "#/entities/CallSession" },
+      "description": "WebRTC signaling sessions."
+    },
+    "/calls/{callId}/callerCandidates/{candidateId}": {
+      "schema": { "$ref": "#/entities/IceCandidateRecord" },
+      "description": "Caller ICE candidates."
+    },
+    "/calls/{callId}/calleeCandidates/{candidateId}": {
+      "schema": { "$ref": "#/entities/IceCandidateRecord" },
+      "description": "Callee ICE candidates."
+    },
+    "/calls/{callId}/meshSignals/{signalId}": {
+      "schema": { "$ref": "#/entities/GroupCallMeshSignal" },
+      "description": "Group call peer-to-peer WebRTC mesh signaling."
+    },
+    "/app_suggestions/{suggestionId}": {
+      "schema": { "$ref": "#/entities/AppSuggestion" },
+      "description": "User improvement suggestions reviewed and selected by the creator account."
+    }
+  }
+}

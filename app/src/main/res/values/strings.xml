@@ -1,0 +1,9 @@
+<resources>
+    <string name="app_name">Yami</string>
+    <string name="suggestions_title">Suggestions &amp; Idées</string>
+    <string name="suggestions_subtitle">Proposez des améliorations pour les prochaines versions de Yami</string>
+    <string name="suggestions_creator_badge">Espace Créateur • bbantangni@gmail.com</string>
+    <string name="suggestions_generate_prompt">Générer le prompt Gemini</string>
+    <string name="suggestions_copy_prompt">Copier le prompt</string>
+</resources>
+
