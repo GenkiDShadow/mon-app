@@ -33,6 +33,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
@@ -46,9 +47,13 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Logout
 import androidx.compose.material.icons.rounded.AutoAwesomeMotion
 import androidx.compose.material.icons.rounded.Block
+import androidx.compose.material.icons.rounded.Call
+import androidx.compose.material.icons.rounded.CallEnd
 import androidx.compose.material.icons.rounded.ChatBubble
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudOff
+import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.MicOff
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.Public
@@ -113,6 +118,7 @@ import com.example.core.SettingsPreferences
 import com.example.core.VoiceAudioEngine
 import com.example.core.YamiAppVisibilityTracker
 import com.example.core.YamiBackgroundSyncService
+import com.example.core.YamiMessagingService
 import com.example.core.YamiNotificationHelper
 import com.example.core.YamiUserSettings
 import com.example.core.configureAppCheck
@@ -150,6 +156,8 @@ import com.google.firebase.auth.auth
 import com.google.firebase.firestore.FirebaseFirestore
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import java.util.Locale
 
 private const val ROUTE_MAIN = "main"
 private const val ROUTE_CHAT = "chat/{conversationId}"
@@ -300,7 +308,7 @@ private fun AuthenticatedShell(
             initializer {
                 val app = checkNotNull(this[APPLICATION_KEY])
                 val db = FirebaseFirestore.getInstance(app.getString(R.string.firestore_database_id))
-                InboxViewModel(ChatRepository(db), SocialAndCallRepository(db), settingsPrefs, currentUserId)
+                InboxViewModel(ChatRepository(app), SocialAndCallRepository(db), settingsPrefs, currentUserId)
             }
         },
     )
@@ -340,7 +348,14 @@ private fun AuthenticatedShell(
             initializer {
                 val app = checkNotNull(this[APPLICATION_KEY])
                 val db = FirebaseFirestore.getInstance(app.getString(R.string.firestore_database_id))
-                CallViewModel(app, SocialAndCallRepository(db), currentUserId, settingsPrefs.settingsFlow)
+                val chatRepo = ChatRepository(app)
+                CallViewModel(
+                    appContext = app,
+                    socialRepo = SocialAndCallRepository(db),
+                    currentUserId = currentUserId,
+                    settingsFlow = settingsPrefs.settingsFlow,
+                    blockedUidsFlow = chatRepo.observeBlockedUids(currentUserId),
+                )
             }
         },
     )
@@ -349,10 +364,10 @@ private fun AuthenticatedShell(
         factory = viewModelFactory {
             initializer {
                 val app = checkNotNull(this[APPLICATION_KEY])
-                val db = FirebaseFirestore.getInstance(app.getString(R.string.firestore_database_id))
                 SettingsViewModel(
                     prefs = SettingsPreferences(app),
-                    chatRepo = ChatRepository(db),
+                    chatRepo = ChatRepository(app),
+                    currentUserId = currentUserId,
                 )
             }
         },
@@ -367,6 +382,17 @@ private fun AuthenticatedShell(
     val actionError by inboxViewModel.actionError.collectAsStateWithLifecycle()
     val activeCall by callViewModel.activeCall.collectAsStateWithLifecycle()
     val activeGroupCalls by callViewModel.activeGroupCallsByConversation.collectAsStateWithLifecycle()
+    val isCallMinimized by callViewModel.isMinimized.collectAsStateWithLifecycle()
+    val isCallMuted by callViewModel.isMuted.collectAsStateWithLifecycle()
+    val callDurationSeconds by callViewModel.callDurationSeconds.collectAsStateWithLifecycle()
+    val callError by callViewModel.callError.collectAsStateWithLifecycle()
+
+    LaunchedEffect(callError, activeCall) {
+        if (callError != null && activeCall == null) {
+            kotlinx.coroutines.delay(5_000L)
+            callViewModel.clearCallError()
+        }
+    }
 
     val effectiveName = currentUserProfile?.displayName?.takeIf { it.isNotBlank() } ?: fallbackUserName
     val primary = MaterialTheme.colorScheme.primary
@@ -388,6 +414,12 @@ private fun AuthenticatedShell(
             if (!granted) {
                 notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
             }
+        }
+    }
+
+    LaunchedEffect(currentUserId, isProfileSynced, currentUserProfile?.sekaiSetupCompleted) {
+        if (isProfileSynced && currentUserProfile?.sekaiSetupCompleted == true) {
+            YamiMessagingService.syncCurrentToken(context)
         }
     }
 
@@ -431,14 +463,10 @@ private fun AuthenticatedShell(
     LaunchedEffect(currentUserId, isOnline, currentUserProfile?.sekaiSetupCompleted) {
         if (currentUserProfile?.sekaiSetupCompleted == true) {
             inboxViewModel.setOnlinePresence(isOnline)
-            if (isOnline) {
-                while (isActive) {
-                    delay(45_000L)
-                    inboxViewModel.setOnlinePresence(NetworkMonitor.isOnline(context))
-                }
-            }
         }
     }
+
+    val quotaStatus by com.example.core.QuotaGuard.status.collectAsStateWithLifecycle()
 
     // Incoming message notifications (in-app banner + Android system notification)
     val navBackStackEntry by navController.currentBackStackEntryAsState()
@@ -461,35 +489,39 @@ private fun AuthenticatedShell(
 
     LaunchedEffect(conversationsState, openConversationId, currentUserId) {
         val convs = (conversationsState as? UiState.Success)?.data ?: return@LaunchedEffect
-        val totalUnread = convs
-            .filter { !it.isArchivedFor(currentUserId) }
-            .sumOf { it.unreadCountFor(currentUserId) }
+        val totalUnread = com.example.model.computeTotalUnreadCount(convs, currentUserId)
         YamiNotificationHelper.updateLauncherBadgeCount(context, totalUnread)
 
         if (!hasSeededMessageTimes) {
+            val persisted = com.example.core.YamiBackgroundSyncHelper.loadPersistedMessageTimes(context, currentUserId)
             convs.forEach { c ->
-                seenMessageTimestamps[c.id] = c.lastMessageAt?.toDate()?.time ?: 0L
+                val msgTime = c.lastMessageAt?.toDate()?.time ?: 0L
+                val known = maxOf(msgTime, persisted[c.id] ?: 0L)
+                seenMessageTimestamps[c.id] = known
             }
             hasSeededMessageTimes = true
             return@LaunchedEffect
         }
+        val persisted = com.example.core.YamiBackgroundSyncHelper.loadPersistedMessageTimes(context, currentUserId)
         convs.forEach { conv ->
             val msgTime = conv.lastMessageAt?.toDate()?.time ?: 0L
-            val prevTime = seenMessageTimestamps[conv.id] ?: 0L
+            val prevTime = maxOf(seenMessageTimestamps[conv.id] ?: 0L, persisted[conv.id] ?: 0L)
             if (msgTime > prevTime) {
                 seenMessageTimestamps[conv.id] = msgTime
+                com.example.core.YamiBackgroundSyncHelper.markConversationMessageSeen(
+                    context,
+                    currentUserId,
+                    conv.id,
+                    msgTime,
+                )
                 val isFromOther = conv.lastMessageSenderId.isNotBlank() &&
                     conv.lastMessageSenderId != currentUserId
                 val isNotViewingThisChat = openConversationId != conv.id
                 if (isFromOther && isNotViewingThisChat && conv.lastMessageText.isNotBlank()) {
-                    val senderTitle = conv.displayTitleFor(currentUserId)
-                    val previewText = if (conv.lastMessageSenderName.isNotBlank() &&
-                        conv.lastMessageSenderName != senderTitle
-                    ) {
-                        "${conv.lastMessageSenderName} : ${conv.lastMessageText}"
-                    } else {
-                        conv.lastMessageText
-                    }
+                    val (senderTitle, previewText) = com.example.core.YamiBackgroundSyncHelper.buildPreview(
+                        conv,
+                        currentUserId,
+                    )
                     activeBanner = InAppMessageBanner(
                         conversationId = conv.id,
                         title = senderTitle,
@@ -811,7 +843,7 @@ private fun AuthenticatedShell(
                                                 app.getString(R.string.firestore_database_id)
                                             )
                                             ChatThreadViewModel(
-                                                repository = ChatRepository(db),
+                                                repository = ChatRepository(app),
                                                 socialRepo = SocialAndCallRepository(db),
                                                 aiChatService = aiChatService,
                                                 voiceEngine = VoiceAudioEngine(app),
@@ -847,6 +879,10 @@ private fun AuthenticatedShell(
                                     currentUserProfile = currentUserProfile,
                                     friendRequests = friendRequests,
                                     readReceiptsEnabled = userSettings.readReceiptsEnabled,
+                                    chatBackgroundStyle = userSettings.chatBackgroundStyle,
+                                    onChangeChatBackground = { style ->
+                                        settingsViewModel.setChatBackgroundStyle(style)
+                                    },
                                     activeGroupCall = activeGroupCalls[conversationId],
                                     onStartCall = { peerUid, peerName, peerPhoto, convId, callType ->
                                         val caller = currentUserProfile ?: UserDirectoryEntry(
@@ -921,9 +957,79 @@ private fun AuthenticatedShell(
             }
         }
 
+        // Global Quota Fallback Banner (manual Retry button, zero retry loops)
+        AnimatedVisibility(
+            visible = quotaStatus.isFirestorePaused,
+            enter = slideInVertically { -it } + fadeIn(),
+            exit = slideOutVertically { -it } + fadeOut(),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .statusBarsPadding()
+                .padding(horizontal = 14.dp, vertical = 10.dp)
+                .zIndex(12f),
+        ) {
+            val scope = androidx.compose.runtime.rememberCoroutineScope()
+            Surface(
+                color = Color(0xFF3B1E12),
+                shape = RoundedCornerShape(16.dp),
+                shadowElevation = 8.dp,
+                modifier = Modifier
+                    .widthIn(max = 520.dp)
+                    .fillMaxWidth()
+                    .border(1.dp, Color(0xFFF59E0B).copy(alpha = 0.7f), RoundedCornerShape(16.dp))
+                    .testTag("quota_fallback_banner"),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(start = 14.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.CloudOff,
+                        contentDescription = null,
+                        tint = Color(0xFFFBBF24),
+                        modifier = Modifier.size(20.dp),
+                    )
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Text(
+                        text = quotaStatus.firestoreMessage ?: com.example.core.QuotaGuard.DEFAULT_FIRESTORE_MESSAGE,
+                        style = MaterialTheme.typography.bodySmall.copy(
+                            color = Color(0xFFFEF3C7),
+                            fontWeight = FontWeight.Medium,
+                        ),
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    androidx.compose.material3.TextButton(
+                        onClick = {
+                            com.example.core.QuotaGuard.resetAll()
+                            ChatRepository.clearSharedListeners()
+                            SocialAndCallRepository.clearSharedListeners()
+                            scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                                com.example.core.YamiBackgroundSyncHelper.runOneShotSync(
+                                    context.applicationContext,
+                                    currentUserId,
+                                )
+                            }
+                        },
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("quota_retry_button"),
+                    ) {
+                        Text(
+                            text = "Réessayer",
+                            color = Color(0xFFFDE68A),
+                            fontWeight = FontWeight.Bold,
+                        )
+                    }
+                }
+            }
+        }
+
         // In-App Floating Message Banner
         AnimatedVisibility(
-            visible = activeBanner != null && activeCall == null,
+            visible = activeBanner != null && (activeCall == null || isCallMinimized),
             enter = slideInVertically { -it } + fadeIn(),
             exit = slideOutVertically { -it } + fadeOut(),
             modifier = Modifier
@@ -987,13 +1093,13 @@ private fun AuthenticatedShell(
                         }
                         IconButton(
                             onClick = { activeBanner = null },
-                            modifier = Modifier.size(32.dp),
+                            modifier = Modifier.size(48.dp),
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.Close,
                                 contentDescription = "Fermer",
                                 tint = YamiTextSecondary,
-                                modifier = Modifier.size(16.dp),
+                                modifier = Modifier.size(18.dp),
                             )
                         }
                     }
@@ -1002,11 +1108,156 @@ private fun AuthenticatedShell(
         }
 
         activeCall?.let { call ->
-            CallOverlayScreen(
-                call = call,
-                viewModel = callViewModel,
-                currentUserId = currentUserId,
-            )
+            if (!isCallMinimized) {
+                CallOverlayScreen(
+                    call = call,
+                    viewModel = callViewModel,
+                    currentUserId = currentUserId,
+                )
+            } else {
+                val peerLabel = when {
+                    call.isGroupCall -> call.conversationTitle.ifBlank { "Appel de groupe" }
+                    call.callerUid == currentUserId -> call.calleeName
+                    else -> call.callerName
+                }.ifBlank { "Appel Yami" }
+                val timerText = if (callDurationSeconds > 0L) {
+                    String.format(Locale.FRANCE, "%02d:%02d", callDurationSeconds / 60L, callDurationSeconds % 60L)
+                } else {
+                    "Appel en cours..."
+                }
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    shape = RoundedCornerShape(24.dp),
+                    shadowElevation = 12.dp,
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(horizontal = 16.dp, vertical = 92.dp)
+                        .widthIn(max = 460.dp)
+                        .fillMaxWidth()
+                        .border(1.5.dp, primary.copy(alpha = 0.7f), RoundedCornerShape(24.dp))
+                        .clickable { callViewModel.setMinimized(false) }
+                        .zIndex(12f)
+                        .testTag("floating_call_pill"),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                    ) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clip(CircleShape)
+                                .background(com.example.ui.theme.YamiEmeraldOnline.copy(alpha = 0.2f)),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Call,
+                                contentDescription = "Revenir à l'appel",
+                                tint = com.example.ui.theme.YamiEmeraldOnline,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = peerLabel,
+                                style = MaterialTheme.typography.titleSmall.copy(
+                                    color = YamiTextPrimary,
+                                    fontWeight = FontWeight.Bold,
+                                ),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = "$timerText • Toucher pour agrandir",
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    color = com.example.ui.theme.YamiEmeraldOnline,
+                                ),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        IconButton(
+                            onClick = callViewModel::toggleMute,
+                            modifier = Modifier.size(48.dp),
+                        ) {
+                            Icon(
+                                imageVector = if (isCallMuted) Icons.Rounded.MicOff else Icons.Rounded.Mic,
+                                contentDescription = "Micro",
+                                tint = if (isCallMuted) com.example.ui.theme.YamiErrorRed else YamiTextPrimary,
+                            )
+                        }
+                        IconButton(
+                            onClick = callViewModel::declineOrHangUp,
+                            modifier = Modifier
+                                .size(48.dp)
+                                .clip(CircleShape)
+                                .background(com.example.ui.theme.YamiErrorRed),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.CallEnd,
+                                contentDescription = "Raccrocher",
+                                tint = Color.White,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        AnimatedVisibility(
+            visible = callError != null && activeCall == null,
+            enter = slideInVertically { -it } + fadeIn(),
+            exit = slideOutVertically { -it } + fadeOut(),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .statusBarsPadding()
+                .padding(horizontal = 16.dp, vertical = 12.dp)
+                .zIndex(14f),
+        ) {
+            callError?.let { message ->
+                Surface(
+                    color = com.example.ui.theme.YamiErrorRed.copy(alpha = 0.94f),
+                    shape = RoundedCornerShape(16.dp),
+                    shadowElevation = 8.dp,
+                    modifier = Modifier
+                        .widthIn(max = 460.dp)
+                        .fillMaxWidth()
+                        .testTag("call_error_banner"),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(start = 16.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.CallEnd,
+                            contentDescription = "Erreur d'appel",
+                            tint = Color.White,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Text(
+                            text = message,
+                            style = MaterialTheme.typography.bodySmall.copy(
+                                color = Color.White,
+                                fontWeight = FontWeight.Medium,
+                            ),
+                            modifier = Modifier.weight(1f),
+                        )
+                        IconButton(
+                            onClick = callViewModel::clearCallError,
+                            modifier = Modifier.size(48.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = "Fermer le message d'erreur",
+                                tint = Color.White,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    }
+                }
+            }
         }
     }
 }

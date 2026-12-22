@@ -31,9 +31,14 @@ data class ChessState(
     val mode: String = if (aiElo > 0) "AI_LOCAL" else "PVP", // "PVP", "PASS_AND_PLAY", "AI_LOCAL"
     val halfMoveClock: Int = 0,
     val positionHistory: List<String> = emptyList(),
+    val timeControlSeconds: Int = 0, // 0 = Illimité; e.g. 60, 180, 300, 600, 900
+    val whiteTimeMs: Long = timeControlSeconds.coerceAtLeast(0) * 1000L,
+    val blackTimeMs: Long = timeControlSeconds.coerceAtLeast(0) * 1000L,
+    val lastMoveTimestampMs: Long = 0L,
 ) {
     val isPassAndPlay: Boolean get() = mode == "PASS_AND_PLAY"
     val isLocalAi: Boolean get() = mode == "AI_LOCAL" || aiElo > 0
+    val hasClock: Boolean get() = timeControlSeconds > 0
 
     fun pieceAt(sq: Int): Char = board.getOrNull(sq) ?: '.'
     fun isFinished(): Boolean = result.isNotBlank()
@@ -52,15 +57,21 @@ object ChessEngine {
 
     private const val MATE_SCORE = 100_000
 
+    val TIME_CONTROL_PRESETS = listOf(0, 60, 180, 300, 600, 900)
+
     fun initialChessJson(
         aiElo: Int = 0,
         mode: String = if (aiElo > 0) "AI_LOCAL" else "PVP",
+        timeControlSeconds: Int = 0,
     ): String {
+        val safeSeconds = timeControlSeconds.coerceIn(0, 3600)
+        val initialMs = safeSeconds * 1000L
         val resolvedMode = if (aiElo > 0) "AI_LOCAL" else mode
+        val clockSuffix = if (safeSeconds > 0) " • ${safeSeconds / 60} min" else ""
         val event = when (resolvedMode) {
-            "AI_LOCAL" -> "Aux Blancs de jouer • IA Locale ($aiElo ELO)"
-            "PASS_AND_PLAY" -> "Aux Blancs de jouer • Passe-et-Joue"
-            else -> "Aux Blancs de jouer"
+            "AI_LOCAL" -> "Aux Blancs de jouer • IA Locale ($aiElo ELO)$clockSuffix"
+            "PASS_AND_PLAY" -> "Aux Blancs de jouer • Passe-et-Joue$clockSuffix"
+            else -> "Aux Blancs de jouer$clockSuffix"
         }
         val initialKey = positionKey(INITIAL_BOARD, "W", "KQkq", -1)
         return encodeChess(
@@ -69,6 +80,10 @@ object ChessEngine {
                 mode = resolvedMode,
                 lastEvent = event,
                 positionHistory = listOf(initialKey),
+                timeControlSeconds = safeSeconds,
+                whiteTimeMs = initialMs,
+                blackTimeMs = initialMs,
+                lastMoveTimestampMs = 0L,
             )
         )
     }
@@ -93,6 +108,8 @@ object ChessEngine {
                 aiElo > 0 -> "AI_LOCAL"
                 else -> "PVP"
             }
+            val timeControlSeconds = obj.optInt("timeControlSeconds", 0).coerceIn(0, 3600)
+            val defaultTimeMs = timeControlSeconds * 1000L
             ChessState(
                 board = board,
                 turn = obj.optString("turn", "W"),
@@ -111,6 +128,10 @@ object ChessEngine {
                 mode = mode,
                 halfMoveClock = obj.optInt("halfMoveClock", 0),
                 positionHistory = posHistory,
+                timeControlSeconds = timeControlSeconds,
+                whiteTimeMs = obj.optLong("whiteTimeMs", defaultTimeMs).coerceAtLeast(0L),
+                blackTimeMs = obj.optLong("blackTimeMs", defaultTimeMs).coerceAtLeast(0L),
+                lastMoveTimestampMs = obj.optLong("lastMoveTimestampMs", 0L).coerceAtLeast(0L),
             )
         } catch (_: Exception) {
             ChessState()
@@ -136,7 +157,38 @@ object ChessEngine {
             put("mode", state.mode)
             put("halfMoveClock", state.halfMoveClock)
             put("positionHistory", JSONArray(state.positionHistory.takeLast(120)))
+            put("timeControlSeconds", state.timeControlSeconds)
+            put("whiteTimeMs", state.whiteTimeMs.coerceAtLeast(0L))
+            put("blackTimeMs", state.blackTimeMs.coerceAtLeast(0L))
+            put("lastMoveTimestampMs", state.lastMoveTimestampMs.coerceAtLeast(0L))
         }.toString()
+    }
+
+    fun remainingTimeMs(
+        state: ChessState,
+        color: String,
+        nowMs: Long = System.currentTimeMillis(),
+    ): Long {
+        if (!state.hasClock) return 0L
+        val base = if (color == "W") state.whiteTimeMs else state.blackTimeMs
+        if (state.isFinished() || state.turn != color || state.lastMoveTimestampMs <= 0L) {
+            return base.coerceAtLeast(0L)
+        }
+        val elapsed = (nowMs - state.lastMoveTimestampMs).coerceAtLeast(0L)
+        return (base - elapsed).coerceAtLeast(0L)
+    }
+
+    fun formatClockMs(ms: Long): String {
+        val clamped = ms.coerceAtLeast(0L)
+        val totalSeconds = clamped / 1000L
+        val minutes = totalSeconds / 60L
+        val seconds = totalSeconds % 60L
+        return if (clamped < 20_000L) {
+            val tenths = (clamped % 1000L) / 100L
+            "%d:%02d.%d".format(minutes, seconds, tenths)
+        } else {
+            "%02d:%02d".format(minutes, seconds)
+        }
     }
 
     fun isWhitePiece(c: Char): Boolean = c in 'A'..'Z'
@@ -354,6 +406,7 @@ object ChessEngine {
         fromSq: Int,
         toSq: Int,
         promotionChoice: Char = 'Q',
+        nowMs: Long = System.currentTimeMillis(),
     ): Triple<ChessState, Int, String?> {
         if (state.isFinished()) {
             return Triple(state, if (state.turn == "W") 0 else 1, null)
@@ -362,6 +415,22 @@ object ChessEngine {
             return Triple(state, if (state.turn == "W") 0 else 1, null)
         }
         val whiteTurn = state.turn == "W"
+        var nextWhiteTimeMs = state.whiteTimeMs
+        var nextBlackTimeMs = state.blackTimeMs
+        if (state.hasClock && state.lastMoveTimestampMs > 0L) {
+            val elapsed = (nowMs - state.lastMoveTimestampMs).coerceAtLeast(0L)
+            if (whiteTurn) {
+                nextWhiteTimeMs = (state.whiteTimeMs - elapsed).coerceAtLeast(0L)
+                if (nextWhiteTimeMs <= 0L) {
+                    return timeout(state, playerUids, playerNames, "W")
+                }
+            } else {
+                nextBlackTimeMs = (state.blackTimeMs - elapsed).coerceAtLeast(0L)
+                if (nextBlackTimeMs <= 0L) {
+                    return timeout(state, playerUids, playerNames, "B")
+                }
+            }
+        }
         val candidates = legalMovesFrom(state, fromSq).filter { it.to == toSq }
         if (candidates.isEmpty()) {
             return Triple(state, if (whiteTurn) 0 else 1, null)
@@ -478,9 +547,37 @@ object ChessEngine {
             mode = state.mode,
             halfMoveClock = nextHalfMove,
             positionHistory = nextPosHistory,
+            timeControlSeconds = state.timeControlSeconds,
+            whiteTimeMs = nextWhiteTimeMs,
+            blackTimeMs = nextBlackTimeMs,
+            lastMoveTimestampMs = if (state.hasClock && result.isBlank()) nowMs else 0L,
         )
         val nextTurnIdx = if (state.isPassAndPlay) 0 else if (oppWhite) 0 else 1
         return Triple(nextState, nextTurnIdx, winnerName)
+    }
+
+    fun timeout(
+        state: ChessState,
+        playerUids: List<String>,
+        playerNames: Map<String, String>,
+        timedOutColor: String,
+    ): Triple<ChessState, Int, String?> {
+        if (state.isFinished() || !state.hasClock) return Triple(state, 0, null)
+        val whiteTimedOut = timedOutColor == "W"
+        val winnerResult = if (whiteTimedOut) "BLACK" else "WHITE"
+        val whiteName = sideDisplayName(state, playerUids, playerNames, isWhiteSide = true)
+        val blackName = sideDisplayName(state, playerUids, playerNames, isWhiteSide = false)
+        val winnerName = if (whiteTimedOut) blackName else whiteName
+        val loserName = if (whiteTimedOut) whiteName else blackName
+        val nextState = state.copy(
+            result = winnerResult,
+            resultReason = "Temps écoulé",
+            lastEvent = "$loserName a perdu au temps • $winnerName gagne",
+            whiteTimeMs = if (whiteTimedOut) 0L else state.whiteTimeMs,
+            blackTimeMs = if (whiteTimedOut) state.blackTimeMs else 0L,
+            lastMoveTimestampMs = 0L,
+        )
+        return Triple(nextState, 0, winnerName)
     }
 
     fun resign(
@@ -505,6 +602,7 @@ object ChessEngine {
             result = winnerResult,
             resultReason = "Abandon",
             lastEvent = "$loserName abandonne • $winnerName gagne",
+            lastMoveTimestampMs = 0L,
         )
         return Triple(nextState, 0, winnerName)
     }

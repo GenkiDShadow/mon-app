@@ -49,6 +49,8 @@ service cloud.firestore {
              (!('phoneVerified' in data) || data.phoneVerified is bool) &&
              (!('email' in data) || (data.email is string && data.email.size() <= 160)) &&
              (!('photoUrl' in data) || (data.photoUrl is string && data.photoUrl.size() <= 500)) &&
+             (!('fcmTokens' in data) || (data.fcmTokens is list && data.fcmTokens.size() <= 10 && (data.fcmTokens.size() == 0 || data.fcmTokens[0] is string))) &&
+             (!('blockedUids' in data) || (data.blockedUids is list && data.blockedUids.size() <= 200 && (data.blockedUids.size() == 0 || data.blockedUids[0] is string))) &&
              data.createdAt is timestamp && data.createdAt <= request.time &&
              data.updatedAt is timestamp && data.updatedAt <= request.time;
     }
@@ -335,7 +337,7 @@ service cloud.firestore {
                        request.auth.uid == userId &&
                        incoming().uid == request.auth.uid &&
                        incoming().keys().hasAll(['uid', 'displayName', 'createdAt', 'updatedAt']) &&
-                       incoming().keys().hasOnly(['uid', 'email', 'displayName', 'firstName', 'lastName', 'phoneNumber', 'phoneVerified', 'photoUrl', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['uid', 'email', 'displayName', 'firstName', 'lastName', 'phoneNumber', 'phoneVerified', 'photoUrl', 'fcmTokens', 'blockedUids', 'createdAt', 'updatedAt']) &&
                        isValidPrivateUser(incoming());
 
       allow update: if isSignedIn() &&
@@ -344,7 +346,7 @@ service cloud.firestore {
                        incoming().uid == existing().uid &&
                        incoming().createdAt == existing().createdAt &&
                        isValidPrivateUser(incoming()) &&
-                       incoming().diff(existing()).affectedKeys().hasOnly(['email', 'displayName', 'firstName', 'lastName', 'phoneNumber', 'phoneVerified', 'photoUrl', 'updatedAt']);
+                       incoming().diff(existing()).affectedKeys().hasOnly(['email', 'displayName', 'firstName', 'lastName', 'phoneNumber', 'phoneVerified', 'photoUrl', 'fcmTokens', 'blockedUids', 'updatedAt']);
 
       allow delete: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
 

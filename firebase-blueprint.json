@@ -13,6 +13,8 @@
         "phoneNumber": { "type": "string" },
         "phoneVerified": { "type": "boolean" },
         "photoUrl": { "type": "string" },
+        "fcmTokens": { "type": "array" },
+        "blockedUids": { "type": "array" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },

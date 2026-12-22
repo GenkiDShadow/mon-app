@@ -41,7 +41,7 @@ class NotificationReplyReceiver : BroadcastReceiver() {
                             val senderName = user.displayName?.takeIf { it.isNotBlank() }
                                 ?: user.email?.substringBefore("@")
                                 ?: "Moi"
-                            val repo = ChatRepository(db, auth)
+                            val repo = ChatRepository(appContext)
                             repo.sendUserMessage(
                                 conversationId = convId,
                                 senderName = senderName,
@@ -49,6 +49,10 @@ class NotificationReplyReceiver : BroadcastReceiver() {
                             )
                             repo.markConversationRead(convId)
                             YamiNotificationHelper.cancelMessageNotification(appContext, convId)
+                            val blocked = repo.getBlockedUidsOnce(user.uid)
+                            val convs = repo.syncConversationsOnce(user.uid)
+                            val totalUnread = com.example.model.computeTotalUnreadCount(convs, user.uid, blocked)
+                            YamiNotificationHelper.updateLauncherBadgeCount(appContext, totalUnread)
                         }
                     }
 

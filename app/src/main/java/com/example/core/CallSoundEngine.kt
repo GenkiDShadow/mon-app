@@ -19,9 +19,6 @@ import kotlinx.coroutines.launch
 
 class CallSoundEngine(context: Context) {
     private val appContext = context.applicationContext
-    private var ringJob: Job? = null
-    private var toneGenerator: ToneGenerator? = null
-    private var ringtone: Ringtone? = null
 
     fun startRinging(
         scope: CoroutineScope,
@@ -32,9 +29,11 @@ class CallSoundEngine(context: Context) {
         stopRinging()
         if (!playTone && !vibrate) return
 
-        ringJob = scope.launch(Dispatchers.Main) {
+        val job = scope.launch(Dispatchers.Main) {
+            var localRingtone: Ringtone? = null
+            var localToneGen: ToneGenerator? = null
             if (playTone && isIncoming) {
-                ringtone = runCatching {
+                localRingtone = runCatching {
                     val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
                     RingtoneManager.getRingtone(appContext, uri)?.apply {
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
@@ -47,54 +46,52 @@ class CallSoundEngine(context: Context) {
                         play()
                     }
                 }.getOrNull()
+                synchronized(lock) { activeRingtone = localRingtone }
             }
 
-            if (playTone && ringtone == null) {
-                toneGenerator = try {
+            if (playTone && localRingtone == null) {
+                localToneGen = try {
                     val stream = if (isIncoming) AudioManager.STREAM_RING else AudioManager.STREAM_VOICE_CALL
                     ToneGenerator(stream, if (isIncoming) 95 else 65)
                 } catch (_: Exception) {
                     null
                 }
+                synchronized(lock) { activeToneGenerator = localToneGen }
             }
 
-            while (isActive) {
-                if (playTone) {
-                    val rt = ringtone
-                    if (rt != null) {
-                        if (!rt.isPlaying) {
-                            runCatching { rt.play() }
-                        }
-                    } else {
-                        try {
-                            val tone = ToneGenerator.TONE_SUP_RINGTONE
-                            toneGenerator?.startTone(tone, 1100)
-                        } catch (_: Exception) {
+            try {
+                while (isActive) {
+                    if (playTone) {
+                        val rt = localRingtone
+                        if (rt != null) {
+                            if (!rt.isPlaying) {
+                                runCatching { rt.play() }
+                            }
+                        } else {
+                            try {
+                                localToneGen?.startTone(ToneGenerator.TONE_SUP_RINGTONE, 1100)
+                            } catch (_: Exception) {
+                            }
                         }
                     }
+                    if (vibrate && isIncoming) {
+                        triggerShortVibration()
+                    }
+                    delay(if (isIncoming) 1800L else 2600L)
                 }
-                if (vibrate && isIncoming) {
-                    triggerShortVibration()
+            } finally {
+                runCatching { localRingtone?.stop() }
+                runCatching {
+                    localToneGen?.stopTone()
+                    localToneGen?.release()
                 }
-                delay(if (isIncoming) 1800L else 2600L)
             }
         }
+        synchronized(lock) { activeRingJob = job }
     }
 
     fun stopRinging() {
-        ringJob?.cancel()
-        ringJob = null
-        try {
-            ringtone?.stop()
-        } catch (_: Exception) {
-        }
-        ringtone = null
-        try {
-            toneGenerator?.stopTone()
-            toneGenerator?.release()
-        } catch (_: Exception) {
-        }
-        toneGenerator = null
+        stopAllRinging()
     }
 
     private fun triggerShortVibration() {
@@ -115,6 +112,33 @@ class CallSoundEngine(context: Context) {
                 }
             }
         } catch (_: Exception) {
+        }
+    }
+
+    companion object {
+        private val lock = Any()
+        private var activeRingJob: Job? = null
+        private var activeRingtone: Ringtone? = null
+        private var activeToneGenerator: ToneGenerator? = null
+
+        fun stopAllRinging() {
+            val job: Job?
+            val rt: Ringtone?
+            val tg: ToneGenerator?
+            synchronized(lock) {
+                job = activeRingJob
+                activeRingJob = null
+                rt = activeRingtone
+                activeRingtone = null
+                tg = activeToneGenerator
+                activeToneGenerator = null
+            }
+            job?.cancel()
+            runCatching { rt?.stop() }
+            runCatching {
+                tg?.stopTone()
+                tg?.release()
+            }
         }
     }
 }

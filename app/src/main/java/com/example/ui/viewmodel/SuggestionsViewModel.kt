@@ -7,6 +7,10 @@ import com.example.data.GamesAndAdminRepository
 import com.example.model.AppSuggestion
 import com.example.model.SuggestionCategory
 import com.example.model.UiState
+import com.google.firebase.ai.type.QuotaExceededException
+import com.google.firebase.ai.type.RequestTimeoutException
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -44,6 +48,8 @@ class SuggestionsViewModel(
 
     private val _feedback = MutableStateFlow<String?>(null)
     val feedback: StateFlow<String?> = _feedback.asStateFlow()
+
+    private var promptJob: Job? = null
 
     fun submitSuggestion(
         authorName: String,
@@ -110,7 +116,8 @@ class SuggestionsViewModel(
             _error.value = "Cochez au moins une suggestion à inclure dans le prompt."
             return
         }
-        viewModelScope.launch {
+        promptJob?.cancel()
+        promptJob = viewModelScope.launch {
             _isGeneratingPrompt.value = true
             _generatedPrompt.value = ""
             _error.value = null
@@ -125,12 +132,25 @@ class SuggestionsViewModel(
                     _generatedPrompt.value = finalPrompt
                 }
                 _feedback.value = "Prompt Gemini prêt à copier."
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: RequestTimeoutException) {
+                _error.value = "Connexion lente : délai dépassé avec Gemini."
+            } catch (e: QuotaExceededException) {
+                _error.value = "Quota IA temporairement atteint. Réessayez plus tard."
             } catch (e: Exception) {
                 _error.value = e.message ?: "Erreur lors de la génération avec Gemini."
             } finally {
                 _isGeneratingPrompt.value = false
             }
         }
+    }
+
+    fun cancelPromptGeneration() {
+        promptJob?.cancel()
+        promptJob = null
+        _isGeneratingPrompt.value = false
+        _feedback.value = "Génération du prompt arrêtée."
     }
 
     fun clearError() {

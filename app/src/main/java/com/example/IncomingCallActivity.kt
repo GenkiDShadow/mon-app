@@ -49,6 +49,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.platform.testTag
 import androidx.lifecycle.lifecycleScope
 import com.example.core.CallSoundEngine
 import com.example.core.YamiNotificationHelper
@@ -78,6 +79,7 @@ class IncomingCallActivity : ComponentActivity() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
             setShowWhenLocked(true)
             setTurnScreenOn(true)
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         } else {
             @Suppress("DEPRECATION")
             window.addFlags(
@@ -92,19 +94,29 @@ class IncomingCallActivity : ComponentActivity() {
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
         )
 
-        activeCallId = intent.getStringExtra(YamiNotificationHelper.EXTRA_CALL_ID).orEmpty()
-        val callerName = intent.getStringExtra(YamiNotificationHelper.EXTRA_CALLER_NAME).orEmpty()
+        soundEngine = CallSoundEngine(this)
+        bindCallIntent(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        bindCallIntent(intent)
+    }
+
+    private fun bindCallIntent(callIntent: Intent) {
+        activeCallId = callIntent.getStringExtra(YamiNotificationHelper.EXTRA_CALL_ID).orEmpty()
+        val callerName = callIntent.getStringExtra(YamiNotificationHelper.EXTRA_CALLER_NAME).orEmpty()
             .ifBlank { "Contact Yami" }
-        val callTypeRaw = intent.getStringExtra(YamiNotificationHelper.EXTRA_CALL_TYPE)
+        val callTypeRaw = callIntent.getStringExtra(YamiNotificationHelper.EXTRA_CALL_TYPE)
         val isVideo = CallType.fromRaw(callTypeRaw) == CallType.VIDEO
-        val isGroup = intent.getBooleanExtra(YamiNotificationHelper.EXTRA_IS_GROUP_CALL, false)
+        val isGroup = callIntent.getBooleanExtra(YamiNotificationHelper.EXTRA_IS_GROUP_CALL, false)
 
         if (activeCallId.isBlank()) {
             finish()
             return
         }
 
-        soundEngine = CallSoundEngine(this)
         soundEngine.startRinging(
             scope = lifecycleScope,
             isIncoming = true,
@@ -112,6 +124,7 @@ class IncomingCallActivity : ComponentActivity() {
             vibrate = true,
         )
 
+        callListener?.remove()
         val db = FirebaseFirestore.getInstance(getString(R.string.firestore_database_id))
         callListener = db.collection("calls").document(activeCallId)
             .addSnapshotListener { snap, _ ->
@@ -285,7 +298,8 @@ private fun IncomingCallScreenContent(
                         modifier = Modifier
                             .size(72.dp)
                             .clip(CircleShape)
-                            .background(YamiErrorRed),
+                            .background(YamiErrorRed)
+                            .testTag("incoming_decline_button"),
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.CallEnd,
@@ -304,7 +318,8 @@ private fun IncomingCallScreenContent(
                         modifier = Modifier
                             .size(72.dp)
                             .clip(CircleShape)
-                            .background(YamiEmeraldOnline),
+                            .background(YamiEmeraldOnline)
+                            .testTag("incoming_accept_button"),
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.Call,

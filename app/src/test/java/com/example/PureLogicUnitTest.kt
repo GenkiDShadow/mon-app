@@ -1,9 +1,14 @@
 package com.example
 
+import com.example.core.CallQualityLevel
 import com.example.core.ChessEngine
 import com.example.core.ChessState
 import com.example.core.GameEngine
+import com.example.core.WebRtcCallManager
+import com.example.data.ChatRepository
+import com.example.model.ChatMessage
 import com.example.model.Conversation
+import com.example.model.SyncStatus
 import com.google.firebase.Timestamp
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
@@ -158,7 +163,7 @@ class PureLogicUnitTest {
         val (afterCapture, nextIdx, winner) = GameEngine.moveLudoToken(captureState, players, names, 0, 0)
         assertEquals(14, afterCapture.tokens["p0"]?.get(0))
         assertEquals(-1, afterCapture.tokens["p1"]?.get(0))
-        assertEquals(1, nextIdx)
+        assertEquals(0, nextIdx) // Extra turn granted on capture
         assertEquals(null, winner)
 
         // Win condition triggers at 56 for all 4 tokens
@@ -269,5 +274,148 @@ class PureLogicUnitTest {
             com.example.model.SuggestionCategory.fromRaw("UNKNOWN_VALUE"),
         )
     }
+
+    @Test
+    fun `reconcileMessages deduplicates confirmed outbox preserves failed items and caps page size`() {
+        val t1 = Timestamp(Date(1700000001000L))
+        val t2 = Timestamp(Date(1700000002000L))
+        val t3 = Timestamp(Date(1700000003000L))
+        val t4 = Timestamp(Date(1700000004000L))
+
+        val remote = listOf(
+            ChatMessage(id = "m1", text = "Un", createdAt = t1, isPendingSync = false),
+            ChatMessage(id = "m2", text = "Deux", createdAt = t2, isPendingSync = false),
+            ChatMessage(id = "m3_pending", text = "Trois", createdAt = t3, isPendingSync = true),
+        )
+        val outbox = listOf(
+            // Confirmed remotely -> remote wins with SyncStatus.SENT
+            ChatMessage(id = "m2", localId = "m2", text = "Deux", createdAt = t2, syncStatus = SyncStatus.SENDING),
+            // Pending local echo that actually failed -> local FAILED must override pending remote
+            ChatMessage(
+                id = "m3_pending",
+                localId = "m3_pending",
+                text = "Trois",
+                createdAt = t3,
+                syncStatus = SyncStatus.FAILED,
+                failureReason = "Réseau coupé",
+            ),
+            // Purely local SENDING message not yet in remote snapshot
+            ChatMessage(id = "m4_local", localId = "m4_local", text = "Quatre", createdAt = t4, syncStatus = SyncStatus.SENDING),
+        )
+
+        val mergedAll = ChatRepository.reconcileMessages(remote, outbox, limit = 10)
+        assertEquals(listOf("m1", "m2", "m3_pending", "m4_local"), mergedAll.map { it.id })
+        assertEquals(SyncStatus.SENT, mergedAll[1].syncStatus)
+        assertEquals(SyncStatus.FAILED, mergedAll[2].syncStatus)
+        assertEquals("Réseau coupé", mergedAll[2].failureReason)
+        assertEquals(SyncStatus.SENDING, mergedAll[3].syncStatus)
+
+        // Pagination cap keeps the most recent N chronological messages
+        val capped = ChatRepository.reconcileMessages(remote, outbox, limit = 2)
+        assertEquals(listOf("m3_pending", "m4_local"), capped.map { it.id })
+    }
+
+    @Test
+    fun `classifyCallQuality maps RTT and packet loss thresholds accurately`() {
+        assertEquals(CallQualityLevel.UNKNOWN, WebRtcCallManager.classifyCallQuality(null, null))
+        assertEquals(CallQualityLevel.EXCELLENT, WebRtcCallManager.classifyCallQuality(75, 0.2))
+        assertEquals(CallQualityLevel.EXCELLENT, WebRtcCallManager.classifyCallQuality(150, 1.9))
+        assertEquals(CallQualityLevel.FAIR, WebRtcCallManager.classifyCallQuality(220, 2.5))
+        assertEquals(CallQualityLevel.FAIR, WebRtcCallManager.classifyCallQuality(350, 5.9))
+        assertEquals(CallQualityLevel.POOR, WebRtcCallManager.classifyCallQuality(420, 0.5))
+        assertEquals(CallQualityLevel.POOR, WebRtcCallManager.classifyCallQuality(90, 7.5))
+    }
+
+    @Test
+    fun `chess clock deducts move time formats low time and ends game on timeout`() {
+        val players = listOf("u1", "u2")
+        val names = mapOf("u1" to "Alice", "u2" to "Bob")
+        val initial = ChessState(aiElo = 0, mode = "PVP", timeControlSeconds = 60)
+        assertTrue(initial.hasClock)
+        assertEquals(60_000L, initial.whiteTimeMs)
+        assertEquals(60_000L, initial.blackTimeMs)
+        assertEquals(0L, initial.lastMoveTimestampMs)
+        assertEquals("01:00", ChessEngine.formatClockMs(60_000L))
+        assertEquals("0:12.4", ChessEngine.formatClockMs(12_450L))
+
+        // First move starts the clock without deducting before game begins
+        val t0 = 1_000_000L
+        val (afterW1, _, _) = ChessEngine.makeMove(initial, players, names, 52, 36, 'Q', nowMs = t0)
+        assertEquals(60_000L, afterW1.whiteTimeMs)
+        assertEquals(60_000L, afterW1.blackTimeMs)
+        assertEquals(t0, afterW1.lastMoveTimestampMs)
+
+        // Black takes 15 seconds to reply
+        val t1 = t0 + 15_000L
+        assertEquals(45_000L, ChessEngine.remainingTimeMs(afterW1, "B", t1))
+        val (afterB1, _, _) = ChessEngine.makeMove(afterW1, players, names, 12, 28, 'Q', nowMs = t1)
+        assertEquals(45_000L, afterB1.blackTimeMs)
+        assertEquals(60_000L, afterB1.whiteTimeMs)
+        assertEquals(t1, afterB1.lastMoveTimestampMs)
+
+        // White exceeds remaining 60 seconds -> loses on time
+        val tTimeout = t1 + 61_000L
+        assertEquals(0L, ChessEngine.remainingTimeMs(afterB1, "W", tTimeout))
+        val (lateMoveState, _, lateWinner) = ChessEngine.makeMove(afterB1, players, names, 62, 45, 'Q', nowMs = tTimeout)
+        assertEquals("BLACK", lateMoveState.result)
+        assertEquals("Temps écoulé", lateMoveState.resultReason)
+        assertEquals("Bob", lateWinner)
+        assertEquals(0L, lateMoveState.whiteTimeMs)
+
+        // Direct timeout helper also ends the game cleanly
+        val (timeoutBState, _, timeoutBWinner) = ChessEngine.timeout(afterW1, players, names, "B")
+        assertEquals("WHITE", timeoutBState.result)
+        assertEquals("Temps écoulé", timeoutBState.resultReason)
+        assertEquals("Alice", timeoutBWinner)
+        assertEquals(0L, timeoutBState.blackTimeMs)
+    }
+
+    @Test
+    fun `formatUnreadBadge caps at 500+ and computeTotalUnreadCount excludes archived and blocked direct peers`() {
+        assertEquals("0", com.example.model.formatUnreadBadge(0))
+        assertEquals("1", com.example.model.formatUnreadBadge(1))
+        assertEquals("499", com.example.model.formatUnreadBadge(499))
+        assertEquals("500", com.example.model.formatUnreadBadge(500))
+        assertEquals("500+", com.example.model.formatUnreadBadge(501))
+        assertEquals("500+", com.example.model.formatUnreadBadge(1250))
+
+        val uid = "me"
+        val groupHuge = Conversation(
+            id = "g1",
+            type = com.example.model.ConversationType.GROUP.name,
+            memberUids = listOf(uid, "u2", "u3"),
+            unreadCountsByUid = mapOf(uid to 642),
+        )
+        assertEquals("500+", groupHuge.formattedUnreadCountFor(uid))
+
+        val blockedDirect = Conversation(
+            id = "d_blocked",
+            type = com.example.model.ConversationType.DIRECT.name,
+            memberUids = listOf(uid, "spammer"),
+            unreadCountsByUid = mapOf(uid to 25),
+        )
+        val archivedDirect = Conversation(
+            id = "d_archived",
+            type = com.example.model.ConversationType.DIRECT.name,
+            memberUids = listOf(uid, "u4"),
+            archivedByUids = listOf(uid),
+            unreadCountsByUid = mapOf(uid to 12),
+        )
+        val activeDirect = Conversation(
+            id = "d_ok",
+            type = com.example.model.ConversationType.DIRECT.name,
+            memberUids = listOf(uid, "friend"),
+            unreadCountsByUid = mapOf(uid to 8),
+        )
+
+        val total = com.example.model.computeTotalUnreadCount(
+            conversations = listOf(groupHuge, blockedDirect, archivedDirect, activeDirect),
+            currentUserId = uid,
+            blockedUids = setOf("spammer"),
+        )
+        assertEquals(650, total)
+        assertEquals("500+", com.example.model.formatUnreadBadge(total))
+    }
 }
+
 

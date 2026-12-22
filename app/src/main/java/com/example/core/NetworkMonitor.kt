@@ -66,4 +66,55 @@ object NetworkMonitor {
             runCatching { cm.unregisterNetworkCallback(callback) }
         }
     }.distinctUntilChanged()
+
+    fun observeNetworkTokens(context: Context): Flow<String> = callbackFlow {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        if (cm == null) {
+            trySend("UNKNOWN")
+            close()
+            return@callbackFlow
+        }
+
+        fun currentToken(): String {
+            val active = cm.activeNetwork ?: return "NONE"
+            val caps = cm.getNetworkCapabilities(active) ?: return "NONE"
+            if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) return "NONE"
+            val transport = when {
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "WIFI"
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "CELL"
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "ETH"
+                else -> "OTHER"
+            }
+            return "$transport:${active.hashCode()}"
+        }
+
+        trySend(currentToken())
+
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                trySend(currentToken())
+            }
+
+            override fun onLost(network: Network) {
+                trySend(currentToken())
+            }
+
+            override fun onCapabilitiesChanged(
+                network: Network,
+                networkCapabilities: NetworkCapabilities,
+            ) {
+                trySend(currentToken())
+            }
+        }
+
+        val request = NetworkRequest.Builder()
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .build()
+        runCatching { cm.registerNetworkCallback(request, callback) }
+            .onFailure { trySend(currentToken()) }
+
+        awaitClose {
+            runCatching { cm.unregisterNetworkCallback(callback) }
+        }
+    }.distinctUntilChanged()
 }

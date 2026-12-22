@@ -36,6 +36,7 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.AlternateEmail
 import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
@@ -43,12 +44,18 @@ import androidx.compose.material.icons.rounded.EmojiEmotions
 import androidx.compose.material.icons.rounded.FiberManualRecord
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PermMedia
 import androidx.compose.material.icons.rounded.PersonAdd
 import androidx.compose.material.icons.rounded.SportsEsports
 import androidx.compose.material.icons.rounded.Videocam
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -78,7 +85,17 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Palette
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.ui.graphics.Brush
+import com.example.core.ChatBackgroundStyle
 import com.example.core.MediaUtils
+import com.example.ui.theme.chatBackgroundGradient
 import com.example.model.AiPersonas
 import com.example.model.AttachmentType
 import com.example.model.CallSession
@@ -100,6 +117,7 @@ import com.example.ui.components.GroupInfoSheet
 import com.example.ui.components.MediaDetailBadge
 import com.example.ui.components.MentionAutocompletePopup
 import com.example.ui.components.MessageBubbleRow
+import com.example.ui.components.MessageListSkeleton
 import com.example.ui.components.StickerLabDialog
 import com.example.ui.components.StreamingAiBubble
 import com.example.ui.theme.YamiErrorRed
@@ -111,6 +129,7 @@ import com.example.ui.viewmodel.GroupGamesViewModel
 import com.example.ui.viewmodel.StickerStockViewModel
 import kotlinx.coroutines.launch
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ChatThreadScreen(
     viewModel: ChatThreadViewModel,
@@ -121,6 +140,8 @@ fun ChatThreadScreen(
     currentUserProfile: UserDirectoryEntry?,
     friendRequests: List<FriendRequest>,
     readReceiptsEnabled: Boolean,
+    chatBackgroundStyle: ChatBackgroundStyle = ChatBackgroundStyle.DEFAULT,
+    onChangeChatBackground: (ChatBackgroundStyle) -> Unit = {},
     activeGroupCall: CallSession?,
     onStartCall: (peerUid: String, peerName: String, peerPhoto: String?, convId: String, type: CallType) -> Unit,
     onStartGroupCall: (Conversation, List<UserDirectoryEntry>, CallType) -> Unit,
@@ -148,6 +169,9 @@ fun ChatThreadScreen(
     val playbackPositionMs by viewModel.playbackPositionMs.collectAsStateWithLifecycle()
     val playbackDurationMs by viewModel.playbackDurationMs.collectAsStateWithLifecycle()
     val savedVoicePositions by viewModel.savedVoicePositions.collectAsStateWithLifecycle()
+    val hasMoreMessages by viewModel.hasMoreMessages.collectAsStateWithLifecycle()
+    val blockedUids by viewModel.blockedUids.collectAsStateWithLifecycle()
+    val isRefreshingMessages by viewModel.isRefreshingMessages.collectAsStateWithLifecycle()
     val isSavingSticker by stickerViewModel.isSaving.collectAsStateWithLifecycle()
 
     val context = LocalContext.current
@@ -162,12 +186,16 @@ fun ChatThreadScreen(
     var draftText by remember { mutableStateOf("") }
     val explicitMentionUids = remember { mutableStateListOf<String>() }
     var activeActionMessage by remember { mutableStateOf<ChatMessage?>(null) }
+    var pendingSilentDeleteMessage by remember { mutableStateOf<ChatMessage?>(null) }
+    var showDirectChatMenu by remember { mutableStateOf(false) }
+    var pendingBlockPeer by remember { mutableStateOf<Pair<String, String>?>(null) }
     var zoomedImageBase64 by remember { mutableStateOf<String?>(null) }
     var activeVideoMessage by remember { mutableStateOf<ChatMessage?>(null) }
     var showGroupInfoSheet by remember { mutableStateOf(false) }
     var showGroupGamesSheet by remember { mutableStateOf(false) }
     var showEmojiStickerSheet by remember { mutableStateOf(false) }
     var showStickerLab by remember { mutableStateOf(false) }
+    var showChatBgPicker by remember { mutableStateOf(false) }
     var pendingCallRequest by remember { mutableStateOf<CallType?>(null) }
 
     val mediaPickerLauncher = rememberLauncherForActivityResult(
@@ -254,25 +282,23 @@ fun ChatThreadScreen(
                     .fillMaxWidth()
                     .background(surface),
             ) {
-                BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
-                    val isNarrow = maxWidth < 360.dp
-                    val topIconSize = if (isNarrow) 38.dp else 48.dp
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = if (isNarrow) 2.dp else 6.dp, vertical = 10.dp),
+                // Row 1: Identity bar (back, avatar, name + status, overflow menu)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 6.dp, vertical = 6.dp),
+                ) {
+                    IconButton(
+                        onClick = onBack,
+                        modifier = Modifier.testTag("chat_back_button"),
                     ) {
-                        IconButton(
-                            onClick = onBack,
-                            modifier = Modifier.size(topIconSize).testTag("chat_back_button"),
-                        ) {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-                                contentDescription = "Retour",
-                                tint = YamiTextPrimary,
-                            )
-                        }
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                            contentDescription = "Retour",
+                            tint = YamiTextPrimary,
+                        )
+                    }
 
                     if (conversation != null) {
                         ConversationAvatar(
@@ -289,23 +315,15 @@ fun ChatThreadScreen(
                                     showGroupInfoSheet = true
                                 },
                         ) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text(
-                                    text = conversation.displayTitleFor(currentUserId),
-                                    style = MaterialTheme.typography.titleMedium.copy(color = YamiTextPrimary),
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                if (conversation.parsedType == ConversationType.AI) {
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Icon(
-                                        imageVector = Icons.Rounded.AutoAwesome,
-                                        contentDescription = "Contact IA",
-                                        tint = YamiVioletAi,
-                                        modifier = Modifier.size(16.dp),
-                                    )
-                                }
-                            }
+                            Text(
+                                text = conversation.displayTitleFor(currentUserId),
+                                style = MaterialTheme.typography.titleMedium.copy(
+                                    color = YamiTextPrimary,
+                                    fontWeight = FontWeight.SemiBold,
+                                ),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                             val directPeer = remember(conversation, directoryUsers, currentUserId) {
                                 if (conversation.parsedType == ConversationType.DIRECT) {
                                     directoryUsers.firstOrNull { it.uid == conversation.peerUidFor(currentUserId) }
@@ -316,8 +334,6 @@ fun ChatThreadScreen(
                             val isDirectPeerOnline = directPeer?.isEffectivelyOnline() == true
                             val subtitle = when {
                                 isAiTyping -> "Écrit..."
-                                conversation.parsedType == ConversationType.AI ->
-                                    AiPersonas.findById(conversation.aiPersonaId)?.role ?: "IA"
                                 conversation.parsedType == ConversationType.GROUP ->
                                     "${conversation.memberUids.size} membres"
                                 isDirectPeerOnline -> "En ligne"
@@ -341,116 +357,62 @@ fun ChatThreadScreen(
                         val canCallPeer = conversation.parsedType == ConversationType.DIRECT &&
                             conversation.peerUidFor(currentUserId) != currentUserId
                         if (canCallPeer) {
-                            IconButton(
-                                onClick = {
-                                    val needed = arrayOf(Manifest.permission.RECORD_AUDIO)
-                                    val hasPerm = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-                                    if (hasPerm) {
-                                        onStartCall(
-                                            conversation.peerUidFor(currentUserId),
-                                            conversation.displayTitleFor(currentUserId),
-                                            conversation.peerPhotoFor(currentUserId),
-                                            conversation.id,
-                                            CallType.AUDIO,
-                                        )
-                                    } else {
-                                        pendingCallRequest = CallType.AUDIO
-                                        callPermissionLauncher.launch(needed)
-                                    }
-                                },
-                                modifier = Modifier.size(topIconSize).testTag("start_voice_call_button"),
-                            ) {
-                                Icon(Icons.Rounded.Call, contentDescription = "Appel vocal", tint = primary)
-                            }
-                            IconButton(
-                                onClick = {
-                                    val needed = arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.CAMERA)
-                                    val hasAll = needed.all {
-                                        ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED
-                                    }
-                                    if (hasAll) {
-                                        onStartCall(
-                                            conversation.peerUidFor(currentUserId),
-                                            conversation.displayTitleFor(currentUserId),
-                                            conversation.peerPhotoFor(currentUserId),
-                                            conversation.id,
-                                            CallType.VIDEO,
-                                        )
-                                    } else {
-                                        pendingCallRequest = CallType.VIDEO
-                                        callPermissionLauncher.launch(needed)
-                                    }
-                                },
-                                modifier = Modifier.size(topIconSize).testTag("start_video_call_button"),
-                            ) {
-                                Icon(Icons.Rounded.Videocam, contentDescription = "Appel vidéo", tint = primary)
-                            }
-                        }
-
-                        if (conversation.parsedType == ConversationType.GROUP) {
-                            IconButton(
-                                onClick = {
-                                    val hasPerm = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-                                    if (hasPerm) {
-                                        onStartGroupCall(conversation, directoryUsers, CallType.AUDIO)
-                                    } else {
-                                        pendingCallRequest = CallType.AUDIO
-                                        callPermissionLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
-                                    }
-                                },
-                                modifier = Modifier.size(topIconSize).testTag("start_group_voice_call_button"),
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Call,
-                                    contentDescription = "Appel vocal de groupe",
-                                    tint = primary,
-                                )
-                            }
-                            IconButton(
-                                onClick = {
-                                    val needed = arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.CAMERA)
-                                    val hasAll = needed.all {
-                                        ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED
-                                    }
-                                    if (hasAll) {
-                                        onStartGroupCall(conversation, directoryUsers, CallType.VIDEO)
-                                    } else {
-                                        pendingCallRequest = CallType.VIDEO
-                                        callPermissionLauncher.launch(needed)
-                                    }
-                                },
-                                modifier = Modifier.size(topIconSize).testTag("start_group_video_call_button"),
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Videocam,
-                                    contentDescription = "Appel vidéo de groupe",
-                                    tint = primary,
-                                )
-                            }
-                            IconButton(
-                                onClick = { showGroupInfoSheet = true },
-                                modifier = Modifier.size(topIconSize).testTag("group_info_button"),
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Info,
-                                    contentDescription = "Infos du groupe",
-                                    tint = YamiTextSecondary,
-                                )
-                            }
-                        }
-
-                        if (conversation.parsedType == ConversationType.GROUP ||
-                            (conversation.parsedType == ConversationType.DIRECT && conversation.memberUids.size >= 2)
-                        ) {
-                            IconButton(
-                                onClick = { showGroupGamesSheet = true },
-                                modifier = Modifier.size(topIconSize).testTag("group_games_button"),
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.SportsEsports,
-                                    contentDescription = "Jeux",
-                                    tint = primary,
-                                )
+                            val peerUid = conversation.peerUidFor(currentUserId)
+                            val peerName = conversation.displayTitleFor(currentUserId)
+                            val isPeerBlocked = peerUid in blockedUids
+                            Box {
+                                IconButton(
+                                    onClick = { showDirectChatMenu = true },
+                                    modifier = Modifier.testTag("chat_options_button"),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.MoreVert,
+                                        contentDescription = "Options de discussion",
+                                        tint = YamiTextSecondary,
+                                    )
+                                }
+                                DropdownMenu(
+                                    expanded = showDirectChatMenu,
+                                    onDismissRequest = { showDirectChatMenu = false },
+                                    containerColor = surfaceElevated,
+                                ) {
+                                    DropdownMenuItem(
+                                        text = { Text("Fond de conversation", color = YamiTextPrimary) },
+                                        leadingIcon = {
+                                            Icon(Icons.Rounded.Palette, contentDescription = null, tint = primary)
+                                        },
+                                        onClick = {
+                                            showDirectChatMenu = false
+                                            showChatBgPicker = true
+                                        },
+                                    )
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                text = if (isPeerBlocked) "Débloquer $peerName" else "Bloquer $peerName",
+                                                color = if (isPeerBlocked) primary else YamiErrorRed,
+                                            )
+                                        },
+                                        leadingIcon = {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Block,
+                                                contentDescription = null,
+                                                tint = if (isPeerBlocked) primary else YamiErrorRed,
+                                            )
+                                        },
+                                        onClick = {
+                                            showDirectChatMenu = false
+                                            if (isPeerBlocked) {
+                                                viewModel.unblockPeer(peerUid)
+                                            } else {
+                                                pendingBlockPeer = peerUid to peerName
+                                            }
+                                        },
+                                        modifier = Modifier.testTag(
+                                            if (isPeerBlocked) "chat_unblock_menu_item" else "chat_block_menu_item"
+                                        ),
+                                    )
+                                }
                             }
                         }
                     } else {
@@ -461,6 +423,111 @@ fun ChatThreadScreen(
                         )
                     }
                 }
+
+                // Row 2: Generously spaced action bar (48dp targets, zero crowding)
+                if (conversation != null) {
+                    HorizontalDivider(color = divider.copy(alpha = 0.4f), thickness = 0.5.dp)
+                    val canCallPeer = conversation.parsedType == ConversationType.DIRECT &&
+                        conversation.peerUidFor(currentUserId) != currentUserId
+                    val isGroup = conversation.parsedType == ConversationType.GROUP
+                    val canPlayGames = isGroup ||
+                        (conversation.parsedType == ConversationType.DIRECT && conversation.memberUids.size >= 2)
+                    Row(
+                        horizontalArrangement = Arrangement.SpaceEvenly,
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                    ) {
+                        if (canCallPeer || isGroup) {
+                            ChatHeaderActionChip(
+                                icon = Icons.Rounded.Call,
+                                label = "Appel",
+                                tint = primary,
+                                tag = if (isGroup) "start_group_voice_call_button" else "start_voice_call_button",
+                                onClick = {
+                                    val needed = arrayOf(Manifest.permission.RECORD_AUDIO)
+                                    val hasPerm = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+                                    if (hasPerm) {
+                                        if (isGroup) {
+                                            onStartGroupCall(conversation, directoryUsers, CallType.AUDIO)
+                                        } else {
+                                            onStartCall(
+                                                conversation.peerUidFor(currentUserId),
+                                                conversation.displayTitleFor(currentUserId),
+                                                conversation.peerPhotoFor(currentUserId),
+                                                conversation.id,
+                                                CallType.AUDIO,
+                                            )
+                                        }
+                                    } else {
+                                        pendingCallRequest = CallType.AUDIO
+                                        callPermissionLauncher.launch(needed)
+                                    }
+                                },
+                            )
+                            ChatHeaderActionChip(
+                                icon = Icons.Rounded.Videocam,
+                                label = "Vidéo",
+                                tint = primary,
+                                tag = if (isGroup) "start_group_video_call_button" else "start_video_call_button",
+                                onClick = {
+                                    val needed = arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.CAMERA)
+                                    val hasAll = needed.all {
+                                        ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED
+                                    }
+                                    if (hasAll) {
+                                        if (isGroup) {
+                                            onStartGroupCall(conversation, directoryUsers, CallType.VIDEO)
+                                        } else {
+                                            onStartCall(
+                                                conversation.peerUidFor(currentUserId),
+                                                conversation.displayTitleFor(currentUserId),
+                                                conversation.peerPhotoFor(currentUserId),
+                                                conversation.id,
+                                                CallType.VIDEO,
+                                            )
+                                        }
+                                    } else {
+                                        pendingCallRequest = CallType.VIDEO
+                                        callPermissionLauncher.launch(needed)
+                                    }
+                                },
+                            )
+                        }
+                        if (canPlayGames) {
+                            ChatHeaderActionChip(
+                                icon = Icons.Rounded.SportsEsports,
+                                label = "Jeux",
+                                tint = primary,
+                                tag = "group_games_button",
+                                onClick = { showGroupGamesSheet = true },
+                            )
+                        }
+                        ChatHeaderActionChip(
+                            icon = Icons.Rounded.Palette,
+                            label = "Fond",
+                            tint = primary,
+                            tag = "chat_background_button",
+                            onClick = { showChatBgPicker = true },
+                        )
+                        ChatHeaderActionChip(
+                            icon = Icons.Rounded.Refresh,
+                            label = if (isRefreshingMessages) "..." else "Actualiser",
+                            tint = primary,
+                            tag = "chat_refresh_messages_button",
+                            onClick = { viewModel.refreshMessages(silent = false) },
+                        )
+                        if (isGroup) {
+                            ChatHeaderActionChip(
+                                icon = Icons.Rounded.Info,
+                                label = "Infos",
+                                tint = YamiTextSecondary,
+                                tag = "group_info_button",
+                                onClick = { showGroupInfoSheet = true },
+                            )
+                        }
+                    }
                 }
                 if (activeGroupCall != null) {
                     val isVideoGroup = activeGroupCall.parsedCallType == CallType.VIDEO
@@ -931,11 +998,72 @@ fun ChatThreadScreen(
             }
         },
     ) { innerPadding ->
+        val (chatBgTop, chatBgBottom) = chatBackgroundGradient(chatBackgroundStyle, bg)
         Box(
             modifier = Modifier
                 .fillMaxSize()
+                .background(Brush.verticalGradient(listOf(chatBgTop, chatBgBottom)))
                 .padding(innerPadding),
         ) {
+            if (showChatBgPicker) {
+                AlertDialog(
+                    onDismissRequest = { showChatBgPicker = false },
+                    containerColor = surface,
+                    title = { Text("Fond de conversation", color = YamiTextPrimary) },
+                    text = {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            ChatBackgroundStyle.entries.forEach { bgStyle ->
+                                val (cTop, cBot) = chatBackgroundGradient(bgStyle, bg)
+                                val selected = chatBackgroundStyle == bgStyle
+                                Column(
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    modifier = Modifier
+                                        .width(68.dp)
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .clickable {
+                                            onChangeChatBackground(bgStyle)
+                                            showChatBgPicker = false
+                                        }
+                                        .padding(4.dp)
+                                        .testTag("chat_quick_bg_${bgStyle.name.lowercase()}"),
+                                ) {
+                                    Box(
+                                        contentAlignment = Alignment.Center,
+                                        modifier = Modifier
+                                            .size(48.dp)
+                                            .clip(CircleShape)
+                                            .background(Brush.verticalGradient(listOf(cTop, cBot)))
+                                            .border(
+                                                if (selected) 2.5.dp else 1.dp,
+                                                if (selected) primary else Color.White.copy(alpha = 0.22f),
+                                                CircleShape,
+                                            ),
+                                    ) {
+                                        if (selected) {
+                                            Icon(Icons.Rounded.Check, contentDescription = "Sélectionné", tint = Color.White)
+                                        }
+                                    }
+                                    Spacer(modifier = Modifier.height(4.dp))
+                                    Text(
+                                        text = bgStyle.label,
+                                        style = MaterialTheme.typography.labelSmall.copy(color = YamiTextSecondary),
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
+                        }
+                    },
+                    confirmButton = {
+                        TextButton(onClick = { showChatBgPicker = false }) {
+                            Text("Fermer", color = primary)
+                        }
+                    },
+                )
+            }
             Column(
                 modifier = Modifier
                     .fillMaxSize()
@@ -978,13 +1106,23 @@ fun ChatThreadScreen(
 
                 when (val state = messagesState) {
                     is UiState.Loading -> {
-                        Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
-                            CircularProgressIndicator(color = primary)
-                        }
+                        MessageListSkeleton()
                     }
                     is UiState.Error -> {
-                        Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize().padding(24.dp)) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center,
+                            modifier = Modifier.fillMaxSize().padding(24.dp),
+                        ) {
                             Text(state.message, style = MaterialTheme.typography.bodyMedium.copy(color = Color(0xFFFCA5A5)))
+                            Spacer(modifier = Modifier.height(12.dp))
+                            Button(
+                                onClick = { viewModel.refreshMessages(silent = false) },
+                                colors = ButtonDefaults.buttonColors(containerColor = primary),
+                                modifier = Modifier.heightIn(min = 48.dp).testTag("chat_error_retry_button"),
+                            ) {
+                                Text("Réessayer", color = Color.White)
+                            }
                         }
                     }
                     is UiState.Success -> {
@@ -994,6 +1132,22 @@ fun ChatThreadScreen(
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                             modifier = Modifier.fillMaxSize(),
                         ) {
+                            if (hasMoreMessages) {
+                                item(key = "load_more_messages") {
+                                    Box(
+                                        contentAlignment = Alignment.Center,
+                                        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                                    ) {
+                                        TextButton(
+                                            onClick = viewModel::loadMoreMessages,
+                                            modifier = Modifier.testTag("load_more_messages_button"),
+                                        ) {
+                                            Text("Charger les messages précédents", color = primary)
+                                        }
+                                    }
+                                }
+                            }
+
                             if (state.data.isEmpty() && !isAiTyping) {
                                 item {
                                     Box(
@@ -1044,6 +1198,9 @@ fun ChatThreadScreen(
                                     onSaveSticker = { viewModel.saveReceivedStickerToStock(message) },
                                     isActionMenuOpen = activeActionMessage?.id == message.id,
                                     onCloseActionMenu = { activeActionMessage = null },
+                                    onRetryFailedMessage = { localId -> viewModel.retryFailedMessage(localId) },
+                                    onCancelFailedMessage = { localId -> viewModel.cancelFailedMessage(localId) },
+                                    onDeleteSilently = { pendingSilentDeleteMessage = message },
                                 )
                             }
 
@@ -1056,6 +1213,7 @@ fun ChatThreadScreen(
                                             "Yami IA"
                                         },
                                         partialText = streamingAiText.orEmpty(),
+                                        onStopAi = { viewModel.cancelAiGeneration() },
                                     )
                                 }
                             }
@@ -1147,4 +1305,104 @@ fun ChatThreadScreen(
             onDismiss = { showGroupGamesSheet = false },
         )
     }
+
+    pendingSilentDeleteMessage?.let { msgToDelete ->
+        AlertDialog(
+            onDismissRequest = { pendingSilentDeleteMessage = null },
+            containerColor = surfaceElevated,
+            title = { Text("Retirer ce message ?", color = YamiTextPrimary) },
+            text = {
+                Text(
+                    text = "Ce message sera supprimé discrètement pour tout le monde, sans afficher de mention de suppression au destinataire.",
+                    color = YamiTextSecondary,
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        pendingSilentDeleteMessage = null
+                        viewModel.deleteMessageSilently(msgToDelete)
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = YamiErrorRed),
+                    modifier = Modifier.testTag("confirm_silent_delete_button"),
+                ) {
+                    Text("Supprimer", color = Color.White)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingSilentDeleteMessage = null }) {
+                    Text("Annuler", color = YamiTextPrimary)
+                }
+            },
+        )
+    }
+
+    pendingBlockPeer?.let { (peerUid, peerName) ->
+        AlertDialog(
+            onDismissRequest = { pendingBlockPeer = null },
+            containerColor = surfaceElevated,
+            title = { Text("Bloquer $peerName ?", color = YamiTextPrimary) },
+            text = {
+                Text(
+                    text = "Vous ne recevrez plus ses messages ni ses appels directs. Vous pourrez le débloquer à tout moment dans Paramètres → Liste noire.",
+                    color = YamiTextSecondary,
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        pendingBlockPeer = null
+                        viewModel.blockPeer(peerUid) { onBack() }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = YamiErrorRed),
+                    modifier = Modifier.testTag("confirm_block_user_button"),
+                ) {
+                    Text("Bloquer", color = Color.White)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingBlockPeer = null }) {
+                    Text("Annuler", color = YamiTextPrimary)
+                }
+            },
+        )
+    }
 }
+
+@Composable
+private fun ChatHeaderActionChip(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
+    tint: Color,
+    tag: String,
+    onClick: () -> Unit,
+) {
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
+        modifier = Modifier
+            .heightIn(min = 48.dp)
+            .widthIn(min = 56.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 6.dp)
+            .testTag(tag),
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = label,
+            tint = tint,
+            modifier = Modifier.size(20.dp),
+        )
+        Spacer(modifier = Modifier.height(2.dp))
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall.copy(
+                color = YamiTextPrimary,
+                fontWeight = FontWeight.Medium,
+            ),
+            maxLines = 1,
+        )
+    }
+}
+

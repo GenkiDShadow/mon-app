@@ -26,6 +26,10 @@ fun handleFirestoreError(
         ?: causes.firstOrNull { it !is CancellationException }
         ?: exception
 
+    if (QuotaGuard.isQuotaError(rootError) || QuotaGuard.isQuotaError(exception)) {
+        QuotaGuard.tripFirestore()
+    }
+
     val auth = FirebaseAuth.getInstance()
     val currentUser = auth.currentUser
 

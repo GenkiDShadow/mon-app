@@ -2,6 +2,7 @@ package com.example.ui.screens
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.RepeatMode
@@ -45,6 +46,7 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Groups
 import androidx.compose.material.icons.rounded.Headset
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MicOff
@@ -52,6 +54,7 @@ import androidx.compose.material.icons.rounded.PhoneInTalk
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material.icons.rounded.VideocamOff
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
@@ -91,6 +94,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.core.AudioOutputRoute
+import com.example.core.CallQualityLevel
 import com.example.core.MicCapturePreset
 import com.example.model.CallSession
 import com.example.model.CallStatus
@@ -126,6 +130,7 @@ fun CallOverlayScreen(
     val isPushToTalkPressed by viewModel.isPushToTalkPressed.collectAsStateWithLifecycle()
     val hasExternalHeadset by viewModel.hasExternalHeadset.collectAsStateWithLifecycle()
     val callError by viewModel.callError.collectAsStateWithLifecycle()
+    val callQuality by viewModel.callQuality.collectAsStateWithLifecycle()
 
     val isGroup = call.isGroupCall
     val isHost = call.callerUid == currentUserId
@@ -182,13 +187,24 @@ fun CallOverlayScreen(
         }
     }
 
+    val bluetoothPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            viewModel.setAudioRoute(AudioOutputRoute.BLUETOOTH)
+        }
+    }
+
     var localRenderer by remember { mutableStateOf<SurfaceViewRenderer?>(null) }
     var remoteRenderer by remember { mutableStateOf<SurfaceViewRenderer?>(null) }
 
     DisposableEffect(Unit) {
         onDispose {
+            viewModel.attachVideoRenderers(null, null)
             localRenderer?.release()
             remoteRenderer?.release()
+            localRenderer = null
+            remoteRenderer = null
         }
     }
 
@@ -297,13 +313,32 @@ fun CallOverlayScreen(
             }
         }
 
+        IconButton(
+            onClick = { viewModel.setMinimized(true) },
+            modifier = Modifier
+                .align(Alignment.TopStart)
+                .statusBarsPadding()
+                .padding(16.dp)
+                .size(48.dp)
+                .clip(CircleShape)
+                .background(Color.Black.copy(alpha = 0.36f))
+                .testTag("call_minimize_button"),
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.KeyboardArrowDown,
+                contentDescription = "Réduire l'appel",
+                tint = Color.White,
+                modifier = Modifier.size(26.dp),
+            )
+        }
+
         // Top call header & participant status area
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .statusBarsPadding()
-                .padding(top = 24.dp, start = 20.dp, end = 20.dp),
+                .padding(top = 24.dp, start = 72.dp, end = 72.dp),
         ) {
             Surface(
                 color = primary.copy(alpha = 0.28f),
@@ -409,6 +444,33 @@ fun CallOverlayScreen(
                         )
                     }
                 }
+                if (isConnected && !isIncomingRinging && callQuality.level != CallQualityLevel.UNKNOWN) {
+                    val qualityColor = when (callQuality.level) {
+                        CallQualityLevel.EXCELLENT -> YamiEmeraldOnline
+                        CallQualityLevel.FAIR -> YamiGoldPrimary
+                        CallQualityLevel.POOR -> YamiErrorRed
+                        CallQualityLevel.UNKNOWN -> Color.White
+                    }
+                    Surface(
+                        color = qualityColor.copy(alpha = 0.24f),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.border(
+                            width = 1.dp,
+                            color = qualityColor.copy(alpha = 0.65f),
+                            shape = RoundedCornerShape(10.dp),
+                        ),
+                    ) {
+                        val rttSuffix = callQuality.rttMs?.let { " • ${it}ms" }.orEmpty()
+                        Text(
+                            text = "${callQuality.level.label}$rttSuffix",
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                color = Color.White,
+                                fontWeight = FontWeight.SemiBold,
+                            ),
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                        )
+                    }
+                }
             }
 
             if (isHostMutedMe && !isIncomingRinging) {
@@ -453,6 +515,7 @@ fun CallOverlayScreen(
                             contentDescription = "Fermer",
                             tint = Color.White,
                             modifier = Modifier
+                                .minimumInteractiveComponentSize()
                                 .size(18.dp)
                                 .clickable { viewModel.clearCallError() },
                         )
@@ -731,7 +794,19 @@ fun CallOverlayScreen(
                 audioRoute = audioRoute,
                 isPushToTalk = isPushToTalk,
                 hasExternalHeadset = hasExternalHeadset,
-                onSelectAudioRoute = viewModel::setAudioRoute,
+                onSelectAudioRoute = { route ->
+                    if (route == AudioOutputRoute.BLUETOOTH &&
+                        Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                        ContextCompat.checkSelfPermission(
+                            context,
+                            Manifest.permission.BLUETOOTH_CONNECT,
+                        ) != PackageManager.PERMISSION_GRANTED
+                    ) {
+                        bluetoothPermissionLauncher.launch(Manifest.permission.BLUETOOTH_CONNECT)
+                    } else {
+                        viewModel.setAudioRoute(route)
+                    }
+                },
                 onSelectMicPreset = viewModel::setMicPreset,
                 onChangeMicGain = viewModel::setMicGain,
                 onTogglePushToTalk = viewModel::setPushToTalkEnabled,

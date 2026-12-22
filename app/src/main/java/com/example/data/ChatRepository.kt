@@ -1,10 +1,15 @@
 package com.example.data
 
 import android.content.Context
+import java.util.Date
 import com.example.R
 import com.example.core.NetworkMonitor
 import com.example.core.OperationType
+import com.example.core.QuotaGuard
 import com.example.core.handleFirestoreError
+import com.example.data.local.CachedConversationEntity
+import com.example.data.local.CachedMessageEntity
+import com.example.data.local.YamiDatabase
 import com.example.model.AiPersona
 import com.example.model.AiPersonas
 import com.example.model.AttachmentType
@@ -15,6 +20,7 @@ import com.example.model.FriendRequest
 import com.example.model.FriendRequestStatus
 import com.example.model.GroupInviteEntry
 import com.example.model.SenderType
+import com.example.model.SyncStatus
 import com.example.model.UserDirectoryEntry
 import com.google.firebase.Firebase
 import com.google.firebase.Timestamp
@@ -28,12 +34,26 @@ import com.google.firebase.firestore.MetadataChanges
 import com.google.firebase.firestore.Source
 import com.google.firebase.firestore.snapshots
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.retryWhen
+import kotlinx.coroutines.flow.shareIn
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.withContext
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.random.Random
 
 data class OutgoingAttachment(
@@ -49,15 +69,31 @@ data class OutgoingAttachment(
     val stickerBase64: String? = null,
 )
 
+data class PaginatedMessages(
+    val messages: List<ChatMessage>,
+    val totalCount: Int,
+    val hasMore: Boolean,
+)
+
 class ChatRepository(
     private val db: FirebaseFirestore,
     private val auth: FirebaseAuth = Firebase.auth,
+    private val appContext: Context? = null,
 ) {
     constructor(context: Context) : this(
         FirebaseFirestore.getInstance(
             context.applicationContext.getString(R.string.firestore_database_id)
-        )
+        ),
+        Firebase.auth,
+        context.applicationContext,
     )
+
+    private val resolvedContext: Context?
+        get() = appContext ?: runCatching { auth.app.applicationContext }.getOrNull()
+
+    private val localDb: YamiDatabase? by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        resolvedContext?.let { YamiDatabase.getInstance(it) }
+    }
 
     private fun requireUserId(): String =
         auth.currentUser?.uid
@@ -111,7 +147,7 @@ class ChatRepository(
             val dirSnap = runCatching { dirRef.get().await() }
                 .getOrElse { dirRef.get(Source.CACHE).await() }
             val nowMs = System.currentTimeMillis()
-            val onlineNow = NetworkMonitor.isOnline(auth.app.applicationContext)
+            val onlineNow = resolvedContext?.let { NetworkMonitor.isOnline(it) } ?: true
             if (!dirSnap.exists()) {
                 val createDir = mapOf(
                     "uid" to uid,
@@ -182,13 +218,44 @@ class ChatRepository(
         }
     }
 
-    suspend fun updateOnlinePresence(isOnline: Boolean): Result<Unit> {
+    suspend fun registerFcmToken(token: String): Result<Unit> {
+        val cleanToken = token.trim().take(512)
+        if (cleanToken.isEmpty()) return Result.success(Unit)
+        val uid = auth.currentUser?.uid ?: return Result.success(Unit)
+        val path = "users/$uid"
+        return try {
+            val ref = db.collection("users").document(uid)
+            val snap = runCatching { ref.get().await() }.getOrNull()
+            if (snap != null && snap.exists()) {
+                val existing = (snap.get("fcmTokens") as? List<*>)
+                    ?.mapNotNull { it as? String }
+                    ?.filter { it.isNotBlank() }
+                    .orEmpty()
+                val nextTokens = (listOf(cleanToken) + existing).distinct().take(10)
+                ref.update(
+                    mapOf(
+                        "fcmTokens" to nextTokens,
+                        "updatedAt" to FieldValue.serverTimestamp(),
+                    )
+                ).await()
+            }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun removeFcmToken(token: String): Result<Unit> {
+        val cleanToken = token.trim().take(512)
+        if (cleanToken.isEmpty()) return Result.success(Unit)
         val uid = auth.currentUser?.uid ?: return Result.success(Unit)
         return try {
-            db.collection("user_directory").document(uid).update(
+            db.collection("users").document(uid).update(
                 mapOf(
-                    "isOnline" to isOnline,
-                    "lastSeenMs" to System.currentTimeMillis(),
+                    "fcmTokens" to FieldValue.arrayRemove(cleanToken),
                     "updatedAt" to FieldValue.serverTimestamp(),
                 )
             ).await()
@@ -196,6 +263,128 @@ class ChatRepository(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    // region Privacy-First Blocklist (owner-only /users/{uid}.blockedUids)
+    @Suppress("UNCHECKED_CAST")
+    fun observeBlockedUids(userId: String): Flow<List<String>> {
+        if (userId.isBlank()) return flow { emit(emptyList()) }
+        val key = "${System.identityHashCode(db)}|blocked|$userId"
+        return sharedBlockedUids.getOrPut(key) {
+            val path = "users/$userId"
+            db.collection("users").document(userId)
+                .snapshots()
+                .map { snapshot ->
+                    (snapshot.get("blockedUids") as? List<*>)
+                        ?.mapNotNull { it as? String }
+                        ?.filter { it.isNotBlank() }
+                        ?.distinct()
+                        .orEmpty()
+                }
+                .retryWhen { error, attempt ->
+                    unwrapAndLogFlowError(error, OperationType.GET, path, userId)
+                    if (isTransientFirestoreError(error) && attempt < 4) {
+                        delay((attempt + 1) * 2_000L)
+                        true
+                    } else {
+                        sharedBlockedUids.remove(key)
+                        false
+                    }
+                }
+                .shareIn(sharedScope, SharingStarted.WhileSubscribed(5_000L), replay = 1)
+        } as Flow<List<String>>
+    }
+
+    suspend fun blockUser(targetUid: String): Result<Unit> {
+        val cleanTarget = targetUid.trim()
+        if (cleanTarget.isEmpty()) {
+            return Result.failure(IllegalArgumentException("Utilisateur invalide."))
+        }
+        val uid = try {
+            requireUserId()
+        } catch (e: Exception) {
+            return Result.failure(e)
+        }
+        if (cleanTarget == uid) {
+            return Result.failure(IllegalArgumentException("Impossible de vous bloquer vous-même."))
+        }
+        val path = "users/$uid"
+        return try {
+            val ref = db.collection("users").document(uid)
+            val snap = ref.get().await()
+            val existing = (snap.get("blockedUids") as? List<*>)
+                ?.mapNotNull { it as? String }
+                ?.filter { it.isNotBlank() }
+                ?.distinct()
+                .orEmpty()
+            if (cleanTarget !in existing && existing.size >= 200) {
+                return Result.failure(IllegalStateException("La liste noire est pleine (200 max)."))
+            }
+            ref.update(
+                mapOf(
+                    "blockedUids" to FieldValue.arrayUnion(cleanTarget),
+                    "updatedAt" to FieldValue.serverTimestamp(),
+                )
+            ).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun unblockUser(targetUid: String): Result<Unit> {
+        val cleanTarget = targetUid.trim()
+        if (cleanTarget.isEmpty()) return Result.success(Unit)
+        val uid = try {
+            requireUserId()
+        } catch (e: Exception) {
+            return Result.failure(e)
+        }
+        val path = "users/$uid"
+        return try {
+            db.collection("users").document(uid).update(
+                mapOf(
+                    "blockedUids" to FieldValue.arrayRemove(cleanTarget),
+                    "updatedAt" to FieldValue.serverTimestamp(),
+                )
+            ).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, path)
+            Result.failure(e)
+        }
+    }
+    // endregion
+
+    suspend fun updateOnlinePresence(isOnline: Boolean): Result<Unit> {
+        val uid = auth.currentUser?.uid ?: return Result.success(Unit)
+        if (QuotaGuard.isFirestorePaused) return Result.success(Unit)
+        val nowMs = System.currentTimeMillis()
+        val prevState = lastPresenceByUid[uid]
+        if (prevState != null && prevState.first == isOnline && (nowMs - prevState.second) < PRESENCE_THROTTLE_MS) {
+            return Result.success(Unit)
+        }
+        return try {
+            db.collection("user_directory").document(uid).update(
+                mapOf(
+                    "isOnline" to isOnline,
+                    "lastSeenMs" to nowMs,
+                    "updatedAt" to FieldValue.serverTimestamp(),
+                )
+            ).await()
+            lastPresenceByUid[uid] = isOnline to nowMs
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (QuotaGuard.isQuotaError(e)) QuotaGuard.tripFirestore()
             Result.failure(e)
         }
     }
@@ -325,7 +514,7 @@ class ChatRepository(
                 "bio" to cleanBio,
                 "sekaiSetupCompleted" to true,
                 "discoverable" to true,
-                "isOnline" to NetworkMonitor.isOnline(auth.app.applicationContext),
+                "isOnline" to (resolvedContext?.let { NetworkMonitor.isOnline(it) } ?: true),
                 "lastSeenMs" to System.currentTimeMillis(),
                 "updatedAt" to FieldValue.serverTimestamp(),
             )
@@ -389,9 +578,11 @@ class ChatRepository(
     }
 
     // region Two-Way Friend Requests
-    fun observeFriendRequests(userId: String): Flow<List<FriendRequest>> = flow {
-        val path = "friend_requests"
-        emitAll(
+    fun observeFriendRequests(userId: String): Flow<List<FriendRequest>> {
+        val key = "${System.identityHashCode(db)}|fr|$userId"
+        @Suppress("UNCHECKED_CAST")
+        return sharedFriendRequests.getOrPut(key) {
+            val path = "friend_requests"
             db.collection("friend_requests")
                 .whereArrayContains("memberUids", userId)
                 .snapshots()
@@ -401,11 +592,18 @@ class ChatRepository(
                         DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
                     ).sortedByDescending { it.updatedAt ?: it.createdAt ?: Timestamp(0, 0) }
                 }
-                .catch { error ->
+                .retryWhen { error, attempt ->
                     unwrapAndLogFlowError(error, OperationType.LIST, path, userId)
-                    throw error
+                    if (isTransientFirestoreError(error) && attempt < 4) {
+                        delay((attempt + 1) * 2_000L)
+                        true
+                    } else {
+                        sharedFriendRequests.remove(key)
+                        false
+                    }
                 }
-        )
+                .shareIn(sharedScope, SharingStarted.WhileSubscribed(5_000L), replay = 1)
+        } as Flow<List<FriendRequest>>
     }
 
     suspend fun sendFriendRequest(
@@ -590,9 +788,11 @@ class ChatRepository(
         }
     }
 
-    fun observeCurrentUserDirectory(userId: String): Flow<UserDirectoryEntry?> = flow {
-        val path = "user_directory/$userId"
-        emitAll(
+    fun observeCurrentUserDirectory(userId: String): Flow<UserDirectoryEntry?> {
+        val key = "${System.identityHashCode(db)}|me|$userId"
+        @Suppress("UNCHECKED_CAST")
+        return sharedCurrentUser.getOrPut(key) {
+            val path = "user_directory/$userId"
             db.collection("user_directory").document(userId)
                 .snapshots()
                 .map { snapshot ->
@@ -601,18 +801,28 @@ class ChatRepository(
                         DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
                     )
                 }
-                .catch { error ->
+                .retryWhen { error, attempt ->
                     unwrapAndLogFlowError(error, OperationType.GET, path, userId)
-                    throw error
+                    if (isTransientFirestoreError(error) && attempt < 4) {
+                        delay((attempt + 1) * 2_000L)
+                        true
+                    } else {
+                        sharedCurrentUser.remove(key)
+                        false
+                    }
                 }
-        )
+                .shareIn(sharedScope, SharingStarted.WhileSubscribed(5_000L), replay = 1)
+        } as Flow<UserDirectoryEntry?>
     }
 
-    fun observeDiscoverableUsers(currentUserId: String): Flow<List<UserDirectoryEntry>> = flow {
-        val path = "user_directory"
-        emitAll(
+    fun observeDiscoverableUsers(currentUserId: String): Flow<List<UserDirectoryEntry>> {
+        val key = "${System.identityHashCode(db)}|dir"
+        @Suppress("UNCHECKED_CAST")
+        return sharedDiscoverableUsers.getOrPut(key) {
+            val path = "user_directory"
             db.collection("user_directory")
                 .whereEqualTo("discoverable", true)
+                .limit(100)
                 .snapshots()
                 .map { snapshot ->
                     snapshot.toObjects(
@@ -620,16 +830,25 @@ class ChatRepository(
                         DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
                     ).sortedBy { it.displayName.lowercase() }
                 }
-                .catch { error ->
+                .retryWhen { error, attempt ->
                     unwrapAndLogFlowError(error, OperationType.LIST, path, currentUserId)
-                    throw error
+                    if (isTransientFirestoreError(error) && attempt < 4) {
+                        delay((attempt + 1) * 2_000L)
+                        true
+                    } else {
+                        sharedDiscoverableUsers.remove(key)
+                        false
+                    }
                 }
-        )
+                .shareIn(sharedScope, SharingStarted.WhileSubscribed(5_000L), replay = 1)
+        } as Flow<List<UserDirectoryEntry>>
     }
 
-    fun observeConversations(userId: String): Flow<List<Conversation>> = flow {
-        val path = "conversations"
-        emitAll(
+    @Suppress("UNCHECKED_CAST")
+    private fun observeRemoteConversations(userId: String): Flow<List<Conversation>> {
+        val key = "${System.identityHashCode(db)}|convs|$userId"
+        return sharedConversations.getOrPut(key) {
+            val path = "conversations"
             db.collection("conversations")
                 .whereArrayContains("memberUids", userId)
                 .snapshots()
@@ -641,11 +860,49 @@ class ChatRepository(
                         it.lastMessageAt ?: it.updatedAt ?: it.createdAt ?: Timestamp(0, 0)
                     }
                 }
-                .catch { error ->
+                .retryWhen { error, attempt ->
                     unwrapAndLogFlowError(error, OperationType.LIST, path, userId)
-                    throw error
+                    if (isTransientFirestoreError(error) && attempt < 4) {
+                        delay((attempt + 1) * 2_000L)
+                        true
+                    } else {
+                        sharedConversations.remove(key)
+                        false
+                    }
                 }
-        )
+                .shareIn(sharedScope, SharingStarted.WhileSubscribed(5_000L), replay = 1)
+        } as Flow<List<Conversation>>
+    }
+
+    fun observeConversations(userId: String): Flow<List<Conversation>> = channelFlow {
+        val dao = localDb?.conversationDao()
+        val cacheJob = if (dao != null) {
+            launch {
+                dao.observeConversations(userId).collect { cached ->
+                    if (cached.isNotEmpty()) {
+                        send(cached.map { it.toDomain() })
+                    }
+                }
+            }
+        } else {
+            null
+        }
+
+        observeRemoteConversations(userId).collect { remote ->
+            cacheJob?.cancel()
+            if (dao != null) {
+                withContext(Dispatchers.IO) {
+                    dao.upsertAll(remote.map { CachedConversationEntity.fromDomain(userId, it) })
+                    val activeIds = remote.map { it.id }.filter { it.isNotBlank() }
+                    if (activeIds.isEmpty()) {
+                        dao.clearAllForUser(userId)
+                    } else {
+                        dao.pruneMissing(userId, activeIds)
+                    }
+                }
+            }
+            send(remote)
+        }
     }
 
     fun observeConversation(conversationId: String, userId: String): Flow<Conversation?> = flow {
@@ -666,27 +923,311 @@ class ChatRepository(
         )
     }
 
-    fun observeMessages(conversationId: String, userId: String): Flow<List<ChatMessage>> = flow {
+    fun observeMessages(conversationId: String, userId: String): Flow<List<ChatMessage>> =
+        observeMessagesPage(conversationId, userId, Int.MAX_VALUE).map { it.messages }
+
+    fun observeMessagesPage(
+        conversationId: String,
+        userId: String,
+        limit: Int = 50,
+    ): Flow<PaginatedMessages> = channelFlow {
         val path = "conversations/$conversationId/messages"
-        emitAll(
-            db.collection("conversations")
+        val dao = localDb?.messageDao()
+        val remoteState = MutableStateFlow<List<ChatMessage>?>(null)
+
+        if (dao != null) {
+            launch {
+                combine(
+                    dao.observeMessages(conversationId, userId),
+                    remoteState,
+                ) { cachedEntities, remote ->
+                    val cachedDomain = cachedEntities.map { it.toDomain() }
+                    val effectiveRemote = remote ?: cachedDomain.filter { it.syncStatus == SyncStatus.SENT }
+                    val outbox = cachedDomain.filter { it.syncStatus != SyncStatus.SENT }
+                    val full = reconcileMessages(effectiveRemote, outbox, Int.MAX_VALUE)
+                    val safeLimit = limit.coerceAtLeast(1)
+                    val sliced = if (full.size > safeLimit) full.takeLast(safeLimit) else full
+                    PaginatedMessages(
+                        messages = sliced,
+                        totalCount = full.size,
+                        hasMore = full.size > safeLimit,
+                    )
+                }.collect { page ->
+                    send(page)
+                }
+            }
+        }
+
+        var retryAttempt = 0
+        while (true) {
+            try {
+                db.collection("conversations")
+                    .document(conversationId)
+                    .collection("messages")
+                    .whereArrayContains("memberUids", userId)
+                    .snapshots(MetadataChanges.INCLUDE)
+                    .map { snapshot ->
+                        val isFromCache = snapshot.metadata.isFromCache
+                        val docs = snapshot.documents.mapNotNull { doc ->
+                            val pending = doc.metadata.hasPendingWrites()
+                            doc.toObject(
+                                ChatMessage::class.java,
+                                DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                            )?.copy(
+                                isPendingSync = pending,
+                                localId = doc.id,
+                                syncStatus = if (pending) SyncStatus.SENDING else SyncStatus.SENT,
+                            )
+                        }.sortedBy { it.createdAt ?: Timestamp(Long.MAX_VALUE / 2, 0) }
+                        isFromCache to docs
+                    }
+                    .collect { (isFromCache, remote) ->
+                        retryAttempt = 0
+                        if (dao != null) {
+                            withContext(Dispatchers.IO) {
+                                val toUpsert = remote
+                                    .filter { !it.isPendingSync }
+                                    .map { CachedMessageEntity.fromDomain(userId, it) }
+                                if (toUpsert.isNotEmpty()) {
+                                    dao.upsertAll(toUpsert)
+                                }
+                                val activeIds = remote.map { it.id }.filter { it.isNotBlank() }
+                                val cachedCount = dao.getSyncedCount(conversationId, userId)
+                                if (shouldPruneRoomMessages(isFromCache, activeIds, cachedCount)) {
+                                    if (activeIds.isEmpty()) {
+                                        dao.clearSyncedForConversation(conversationId, userId)
+                                    } else {
+                                        dao.pruneSyncedMissing(conversationId, userId, activeIds)
+                                    }
+                                }
+                            }
+                            if (remote.isNotEmpty() || !isFromCache) {
+                                remoteState.value = remote
+                            }
+                        } else {
+                            val safeLimit = limit.coerceAtLeast(1)
+                            val full = reconcileMessages(remote, emptyList(), Int.MAX_VALUE)
+                            val sliced = if (full.size > safeLimit) full.takeLast(safeLimit) else full
+                            send(
+                                PaginatedMessages(
+                                    messages = sliced,
+                                    totalCount = full.size,
+                                    hasMore = full.size > safeLimit,
+                                )
+                            )
+                        }
+                    }
+                break
+            } catch (error: CancellationException) {
+                val hasFsCause = generateSequence<Throwable>(error) { it.cause }
+                    .take(8)
+                    .any { it is FirebaseFirestoreException }
+                if (!hasFsCause) throw error
+                unwrapAndLogFlowError(error, OperationType.LIST, path, userId)
+                retryAttempt += 1
+                delay((3_000L * retryAttempt).coerceAtMost(15_000L))
+            } catch (error: Exception) {
+                unwrapAndLogFlowError(error, OperationType.LIST, path, userId)
+                if (QuotaGuard.isFirestorePaused) {
+                    val currentRetry = QuotaGuard.status.value.retryVersion
+                    runCatching {
+                        QuotaGuard.status.first { it.retryVersion > currentRetry || !QuotaGuard.isFirestorePaused }
+                    }
+                } else {
+                    retryAttempt += 1
+                    kotlinx.coroutines.delay((3_000L * retryAttempt).coerceAtMost(15_000L))
+                }
+            }
+        }
+    }
+
+    suspend fun getBlockedUidsOnce(userId: String): Set<String> {
+        if (userId.isBlank()) return emptySet()
+        return try {
+            val snap = db.collection("users").document(userId).get().await()
+            @Suppress("UNCHECKED_CAST")
+            (snap.get("blockedUids") as? List<*>)
+                ?.mapNotNull { it as? String }
+                ?.filter { it.isNotBlank() }
+                ?.toSet()
+                .orEmpty()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.GET, "users/$userId")
+            emptySet()
+        }
+    }
+
+    suspend fun getCachedTotalUnread(
+        userId: String,
+        blockedUids: Set<String> = emptySet(),
+    ): Int {
+        val dao = localDb?.conversationDao() ?: return 0
+        return withContext(Dispatchers.IO) {
+            runCatching {
+                val convs = dao.getConversations(userId).map { it.toDomain() }
+                com.example.model.computeTotalUnreadCount(convs, userId, blockedUids)
+            }.getOrDefault(0)
+        }
+    }
+
+    suspend fun syncConversationsOnce(userId: String): List<Conversation> {
+        if (userId.isBlank()) return emptyList()
+        val path = "conversations"
+        return try {
+            val snap = db.collection(path)
+                .whereArrayContains("memberUids", userId)
+                .get()
+                .await()
+            val remote = snap.documents.mapNotNull { doc ->
+                doc.toObject(
+                    Conversation::class.java,
+                    DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
+                )
+            }.sortedByDescending {
+                (it.lastMessageAt ?: it.updatedAt ?: it.createdAt)?.toDate()?.time ?: 0L
+            }
+            val dao = localDb?.conversationDao()
+            if (dao != null) {
+                withContext(Dispatchers.IO) {
+                    if (remote.isNotEmpty()) {
+                        dao.upsertAll(remote.map { CachedConversationEntity.fromDomain(userId, it) })
+                    }
+                    val activeIds = remote.map { it.id }.filter { it.isNotBlank() }
+                    if (activeIds.isEmpty()) {
+                        dao.clearAllForUser(userId)
+                    } else {
+                        dao.pruneMissing(userId, activeIds)
+                    }
+                }
+            }
+            remote
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.LIST, path)
+            val dao = localDb?.conversationDao()
+            if (dao != null) {
+                withContext(Dispatchers.IO) {
+                    runCatching { dao.getConversations(userId).map { it.toDomain() } }.getOrDefault(emptyList())
+                }
+            } else {
+                emptyList()
+            }
+        }
+    }
+
+    /**
+     * Fetches the latest messages of a conversation once and upserts them into Room
+     * without removing older cached history, so notifications opened offline or
+     * immediately after background arrival already show the latest messages.
+     */
+    suspend fun prefetchLatestMessages(
+        conversationId: String,
+        userId: String,
+        limit: Int = 30,
+        force: Boolean = false,
+    ): Int {
+        if (conversationId.isBlank() || userId.isBlank()) return 0
+        if (!force && QuotaGuard.isFirestorePaused) return 0
+        val dao = localDb?.messageDao() ?: return 0
+        val nowMs = System.currentTimeMillis()
+        val throttleKey = "$userId|$conversationId"
+        val lastAt = lastPrefetchAtByConv[throttleKey] ?: 0L
+        if (!force && (nowMs - lastAt) < PREFETCH_COOLDOWN_MS) return 0
+        lastPrefetchAtByConv[throttleKey] = nowMs
+        val path = "conversations/$conversationId/messages"
+        return try {
+            val snap = db.collection("conversations")
                 .document(conversationId)
                 .collection("messages")
                 .whereArrayContains("memberUids", userId)
-                .snapshots(MetadataChanges.INCLUDE)
-                .map { snapshot ->
-                    snapshot.documents.mapNotNull { doc ->
-                        doc.toObject(
-                            ChatMessage::class.java,
-                            DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
-                        )?.copy(isPendingSync = doc.metadata.hasPendingWrites())
-                    }.sortedBy { it.createdAt ?: Timestamp(Long.MAX_VALUE / 2, 0) }
+                .get()
+                .await()
+            val remote = snap.documents.mapNotNull { doc ->
+                doc.toObject(
+                    ChatMessage::class.java,
+                    DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
+                )?.copy(
+                    isPendingSync = false,
+                    localId = doc.id,
+                    syncStatus = SyncStatus.SENT,
+                )
+            }
+                .sortedBy { it.createdAt?.toDate()?.time ?: Long.MAX_VALUE }
+                .takeLast(limit.coerceAtLeast(1))
+            if (remote.isNotEmpty()) {
+                withContext(Dispatchers.IO) {
+                    dao.upsertAll(remote.map { CachedMessageEntity.fromDomain(userId, it) })
                 }
-                .catch { error ->
-                    unwrapAndLogFlowError(error, OperationType.LIST, path, userId)
-                    throw error
-                }
+            }
+            remote.size
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.LIST, path)
+            0
+        }
+    }
+
+    /**
+     * Immediately caches an incoming FCM message payload inside Room so the conversation
+     * displays it with zero delay even before the next Firestore snapshot completes.
+     */
+    suspend fun cacheIncomingFcmMessage(
+        ownerUid: String,
+        conversationId: String,
+        messageId: String?,
+        senderId: String,
+        senderName: String,
+        text: String,
+        createdAtMs: Long,
+        unreadCountHint: Int?,
+    ) {
+        if (ownerUid.isBlank() || conversationId.isBlank() || text.isBlank()) return
+        val dbLocal = localDb ?: return
+        val safeMsgId = messageId?.takeIf { it.isNotBlank() } ?: "fcm_${conversationId}_$createdAtMs"
+        val ts = Timestamp(Date(createdAtMs.coerceAtLeast(1L)))
+        val domainMsg = ChatMessage(
+            id = safeMsgId,
+            conversationId = conversationId,
+            senderId = senderId,
+            senderName = senderName.ifBlank { "Nouveau message" },
+            senderType = "USER",
+            text = text,
+            memberUids = listOf(ownerUid, senderId).filter { it.isNotBlank() }.distinct(),
+            createdAt = ts,
+            updatedAt = ts,
+            isPendingSync = false,
+            localId = safeMsgId,
+            syncStatus = SyncStatus.SENT,
         )
+        withContext(Dispatchers.IO) {
+            runCatching {
+                dbLocal.messageDao().upsert(CachedMessageEntity.fromDomain(ownerUid, domainMsg))
+                val existingConv = dbLocal.conversationDao().getById(conversationId, ownerUid)
+                if (existingConv != null) {
+                    val conv = existingConv.toDomain()
+                    val existingTime = conv.lastMessageAt?.toDate()?.time ?: 0L
+                    if (createdAtMs >= existingTime) {
+                        val updatedUnread = conv.unreadCountsByUid.toMutableMap()
+                        val nextUnread = unreadCountHint?.coerceAtLeast(1)
+                            ?: (conv.unreadCountFor(ownerUid) + 1)
+                        updatedUnread[ownerUid] = maxOf(conv.unreadCountFor(ownerUid), nextUnread)
+                        val updatedConv = conv.copy(
+                            lastMessageText = text,
+                            lastMessageSenderName = senderName.ifBlank { conv.lastMessageSenderName },
+                            lastMessageSenderId = senderId.ifBlank { conv.lastMessageSenderId },
+                            lastMessageAt = ts,
+                            updatedAt = ts,
+                            unreadCountsByUid = updatedUnread,
+                        )
+                        dbLocal.conversationDao().upsert(CachedConversationEntity.fromDomain(ownerUid, updatedConv))
+                    }
+                }
+            }
+        }
     }
 
     suspend fun startOrOpenDirectChat(
@@ -1240,6 +1781,130 @@ class ChatRepository(
         }
     }
 
+    suspend fun retryFailedMessage(conversationId: String, localId: String): Result<Unit> {
+        val uid = try {
+            requireUserId()
+        } catch (e: Exception) {
+            return Result.failure(e)
+        }
+        val dao = localDb?.messageDao()
+            ?: return Result.failure(IllegalStateException("Cache local indisponible."))
+        val cached = withContext(Dispatchers.IO) {
+            dao.getById(localId, uid)?.toDomain()
+        } ?: return Result.failure(IllegalStateException("Message à renvoyer introuvable."))
+
+        val attachment = OutgoingAttachment(
+            type = cached.parsedAttachmentType,
+            name = cached.attachmentName,
+            sizeBytes = cached.attachmentSizeBytes,
+            imageBase64 = cached.imageBase64,
+            audioBase64 = cached.audioBase64,
+            audioDurationMs = cached.audioDurationMs,
+            videoThumbnailBase64 = cached.videoThumbnailBase64,
+            localMediaUri = cached.localMediaUri,
+            stickerId = cached.stickerId,
+            stickerBase64 = cached.stickerBase64,
+        )
+        return sendUserMessage(
+            conversationId = conversationId,
+            senderName = cached.senderName,
+            text = cached.text,
+            attachment = attachment,
+            mentionedUids = cached.mentionedUids,
+            replyTo = null,
+            customReplyPreview = cached.replyToPreview,
+            customReplySenderName = cached.replyToSenderName,
+            existingLocalId = cached.localId.ifBlank { cached.id },
+        )
+    }
+
+    suspend fun cancelFailedMessage(conversationId: String, localId: String) {
+        val dao = localDb?.messageDao() ?: return
+        withContext(Dispatchers.IO) {
+            dao.deleteById(localId)
+        }
+    }
+
+    suspend fun deleteMessageSilently(
+        conversationId: String,
+        messageId: String,
+    ): Result<Unit> {
+        val cleanMsgId = messageId.trim()
+        if (cleanMsgId.isEmpty()) {
+            return Result.failure(IllegalArgumentException("Message introuvable."))
+        }
+        val path = "conversations/$conversationId/messages/$cleanMsgId"
+        return try {
+            val uid = requireUserId()
+            val convRef = db.collection("conversations").document(conversationId)
+            val msgRef = convRef.collection("messages").document(cleanMsgId)
+
+            msgRef.delete().await()
+            localDb?.messageDao()?.let { dao ->
+                withContext(Dispatchers.IO) {
+                    dao.deleteById(cleanMsgId)
+                }
+            }
+
+            // Refresh conversation preview from Room cache first to avoid scanning Firestore messages.
+            runCatching {
+                val cachedLatest = localDb?.messageDao()?.let { dao ->
+                    withContext(Dispatchers.IO) {
+                        dao.getLatestMessage(conversationId, uid)?.toDomain()
+                    }
+                }
+                val latest = cachedLatest ?: run {
+                    if (QuotaGuard.isFirestorePaused) return@run null
+                    val remainingSnap = convRef.collection("messages")
+                        .whereArrayContains("memberUids", uid)
+                        .get()
+                        .await()
+                    remainingSnap.documents
+                        .mapNotNull { doc ->
+                            doc.toObject(
+                                ChatMessage::class.java,
+                                DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                            )
+                        }
+                        .maxByOrNull { it.createdAt?.toDate()?.time ?: 0L }
+                }
+
+                if (latest != null) {
+                    val preview = when (latest.parsedAttachmentType) {
+                        AttachmentType.STICKER -> "✨ Sticker"
+                        AttachmentType.AUDIO -> "🎤 Message vocal"
+                        AttachmentType.VIDEO -> if (latest.text.isNotBlank()) "🎬 ${latest.text}" else "🎬 Vidéo"
+                        AttachmentType.IMAGE -> if (latest.text.isNotBlank()) "📷 ${latest.text}" else "📷 Photo"
+                        AttachmentType.NONE -> latest.text
+                    }.take(300)
+                    val updates = mutableMapOf<String, Any>(
+                        "lastMessageText" to preview,
+                        "lastMessageSenderName" to latest.senderName.take(80),
+                        "lastMessageSenderId" to latest.senderId.take(128),
+                        "updatedAt" to FieldValue.serverTimestamp(),
+                    )
+                    latest.createdAt?.let { updates["lastMessageAt"] = it }
+                    convRef.update(updates).await()
+                } else {
+                    convRef.update(
+                        mapOf(
+                            "lastMessageText" to "Aucun message",
+                            "lastMessageSenderName" to "",
+                            "lastMessageSenderId" to "",
+                            "updatedAt" to FieldValue.serverTimestamp(),
+                        )
+                    ).await()
+                }
+            }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.DELETE, path)
+            Result.failure(e)
+        }
+    }
+
     suspend fun sendUserMessage(
         conversationId: String,
         senderName: String,
@@ -1249,6 +1914,7 @@ class ChatRepository(
         replyTo: ChatMessage? = null,
         customReplyPreview: String? = null,
         customReplySenderName: String? = null,
+        existingLocalId: String? = null,
     ): Result<Unit> {
         val cleanText = text.trim().take(4000)
         val cleanImage = attachment.imageBase64?.takeIf { it.isNotBlank() && it.length <= 350_000 }
@@ -1271,23 +1937,56 @@ class ChatRepository(
         }
 
         val convPath = "conversations/$conversationId"
-        return try {
-            val uid = requireUserId()
-            val onlineNow = NetworkMonitor.isOnline(auth.app.applicationContext)
-            val convRef = db.collection("conversations").document(conversationId)
-            val convSnap = if (onlineNow) {
-                runCatching { convRef.get().await() }.getOrElse { convRef.get(Source.CACHE).await() }
-            } else {
-                runCatching { convRef.get(Source.CACHE).await() }.getOrElse { convRef.get().await() }
-            }
-            val conv = convSnap.toObject(Conversation::class.java)
-                ?: return Result.failure(IllegalStateException("Conversation introuvable."))
+        val uid = try {
+            requireUserId()
+        } catch (e: Exception) {
+            return Result.failure(e)
+        }
+        val cleanSenderName = senderName.ifBlank { "Moi" }.take(80)
+        val convRef = db.collection("conversations").document(conversationId)
+        val msgId = existingLocalId?.takeIf { it.isNotBlank() }
+            ?: convRef.collection("messages").document().id
+        val msgRef = convRef.collection("messages").document(msgId)
+        val dao = localDb?.messageDao()
+        var optimisticMessage: ChatMessage? = null
 
-            val msgRef = convRef.collection("messages").document()
+        return try {
+            val onlineNow = resolvedContext?.let { NetworkMonitor.isOnline(it) } ?: true
+            val cachedConv = localDb?.conversationDao()?.let { convDao ->
+                withContext(Dispatchers.IO) {
+                    runCatching { convDao.getById(conversationId, uid)?.toDomain() }.getOrNull()
+                }
+            }
+            // Prefer fresh conversation metadata when online so memberUids matches Firestore rules.
+            val remoteConv = if (onlineNow) {
+                runCatching { convRef.get().await().toObject(Conversation::class.java) }.getOrNull()
+            } else {
+                null
+            }
+            val conv = remoteConv ?: cachedConv ?: run {
+                val convSnap = runCatching { convRef.get(Source.CACHE).await() }
+                    .getOrElse { convRef.get().await() }
+                convSnap.toObject(Conversation::class.java)
+            } ?: return Result.failure(IllegalStateException("Conversation introuvable."))
+            if (remoteConv != null && localDb != null) {
+                withContext(Dispatchers.IO) {
+                    runCatching {
+                        localDb?.conversationDao()?.upsertAll(
+                            listOf(CachedConversationEntity.fromDomain(uid, remoteConv))
+                        )
+                    }
+                }
+            }
+
+            val cleanMentions = mentionedUids.distinct().take(20)
+            var resolvedReplyId: String? = null
+            var resolvedReplyPreview: String? = null
+            var resolvedReplySender: String? = null
+
             val msgPayload = mutableMapOf<String, Any>(
                 "conversationId" to conversationId,
                 "senderId" to uid,
-                "senderName" to senderName.ifBlank { "Moi" }.take(80),
+                "senderName" to cleanSenderName,
                 "senderType" to SenderType.USER.name,
                 "text" to cleanText,
                 "attachmentType" to resolvedType.name,
@@ -1316,11 +2015,12 @@ class ChatRepository(
                 msgPayload["stickerId"] = it.take(128)
             }
             cleanSticker?.let { msgPayload["stickerBase64"] = it }
-            if (mentionedUids.isNotEmpty()) {
-                msgPayload["mentionedUids"] = mentionedUids.distinct().take(20)
+            if (cleanMentions.isNotEmpty()) {
+                msgPayload["mentionedUids"] = cleanMentions
             }
             if (replyTo != null && replyTo.id.isNotBlank()) {
-                msgPayload["replyToMessageId"] = replyTo.id.take(128)
+                resolvedReplyId = replyTo.id.take(128)
+                msgPayload["replyToMessageId"] = resolvedReplyId
                 val previewText = replyTo.text.ifBlank {
                     when (replyTo.parsedAttachmentType) {
                         AttachmentType.AUDIO -> "🎤 Message vocal"
@@ -1330,12 +2030,54 @@ class ChatRepository(
                         AttachmentType.NONE -> "Message"
                     }
                 }
-                msgPayload["replyToPreview"] = previewText.take(160)
-                msgPayload["replyToSenderName"] = replyTo.senderName.take(80)
+                resolvedReplyPreview = previewText.take(160)
+                resolvedReplySender = replyTo.senderName.take(80)
+                msgPayload["replyToPreview"] = resolvedReplyPreview
+                msgPayload["replyToSenderName"] = resolvedReplySender
             } else if (!customReplyPreview.isNullOrBlank()) {
-                msgPayload["replyToPreview"] = customReplyPreview.trim().take(160)
+                resolvedReplyPreview = customReplyPreview.trim().take(160)
+                msgPayload["replyToPreview"] = resolvedReplyPreview
                 if (!customReplySenderName.isNullOrBlank()) {
-                    msgPayload["replyToSenderName"] = customReplySenderName.trim().take(80)
+                    resolvedReplySender = customReplySenderName.trim().take(80)
+                    msgPayload["replyToSenderName"] = resolvedReplySender
+                }
+            }
+
+            val nowTs = Timestamp.now()
+            optimisticMessage = ChatMessage(
+                id = msgId,
+                conversationId = conversationId,
+                senderId = uid,
+                senderName = cleanSenderName,
+                senderType = SenderType.USER.name,
+                text = cleanText,
+                attachmentType = resolvedType.name,
+                attachmentName = attachment.name?.takeIf { it.isNotBlank() }?.take(140),
+                attachmentSizeBytes = attachment.sizeBytes?.coerceIn(0L, 52_428_800L),
+                imageBase64 = cleanImage,
+                audioBase64 = cleanAudio,
+                audioDurationMs = attachment.audioDurationMs?.coerceIn(0L, 300_000L),
+                videoThumbnailBase64 = cleanVideoThumb,
+                localMediaUri = attachment.localMediaUri?.takeIf { it.isNotBlank() }?.take(500),
+                stickerId = attachment.stickerId?.takeIf { it.isNotBlank() }?.take(128),
+                stickerBase64 = cleanSticker,
+                mentionedUids = cleanMentions,
+                replyToMessageId = resolvedReplyId,
+                replyToPreview = resolvedReplyPreview,
+                replyToSenderName = resolvedReplySender,
+                reactions = emptyMap(),
+                readByUids = listOf(uid),
+                memberUids = conv.memberUids,
+                createdAt = nowTs,
+                updatedAt = nowTs,
+                isPendingSync = true,
+                localId = msgId,
+                syncStatus = SyncStatus.SENDING,
+                failureReason = null,
+            )
+            if (dao != null) {
+                withContext(Dispatchers.IO) {
+                    dao.upsert(CachedMessageEntity.fromDomain(uid, optimisticMessage))
                 }
             }
 
@@ -1358,31 +2100,127 @@ class ChatRepository(
             val nextReadAt = conv.lastReadAtMsByUid.toMutableMap()
             nextReadAt[uid] = System.currentTimeMillis()
 
-            val batch = db.batch()
-            batch.set(msgRef, msgPayload)
-            batch.update(
-                convRef,
-                mapOf(
-                    "lastMessageText" to preview,
-                    "lastMessageSenderName" to senderName.ifBlank { "Moi" }.take(80),
-                    "lastMessageSenderId" to uid,
-                    "lastMessageAt" to FieldValue.serverTimestamp(),
-                    "unreadCountsByUid" to nextUnread,
-                    "lastReadAtMsByUid" to nextReadAt,
-                    "updatedAt" to FieldValue.serverTimestamp(),
-                )
-            )
+            fun buildSendBatch(targetConv: Conversation): com.google.firebase.firestore.WriteBatch {
+                val safeMembers = if (uid in targetConv.memberUids) targetConv.memberUids else (targetConv.memberUids + uid).distinct()
+                val payload = msgPayload.toMutableMap().apply {
+                    put("memberUids", safeMembers)
+                }
+                val unreadMap = targetConv.unreadCountsByUid.toMutableMap()
+                safeMembers.forEach { memberUid ->
+                    if (memberUid == uid) {
+                        unreadMap[uid] = 0
+                    } else {
+                        unreadMap[memberUid] = (unreadMap[memberUid] ?: 0) + 1
+                    }
+                }
+                val readAtMap = targetConv.lastReadAtMsByUid.toMutableMap().apply {
+                    put(uid, System.currentTimeMillis())
+                }
+                return db.batch().apply {
+                    set(msgRef, payload)
+                    update(
+                        convRef,
+                        mapOf(
+                            "lastMessageText" to preview,
+                            "lastMessageSenderName" to cleanSenderName,
+                            "lastMessageSenderId" to uid,
+                            "lastMessageAt" to FieldValue.serverTimestamp(),
+                            "unreadCountsByUid" to unreadMap,
+                            "lastReadAtMsByUid" to readAtMap,
+                            "updatedAt" to FieldValue.serverTimestamp(),
+                        )
+                    )
+                }
+            }
+
             if (onlineNow) {
-                batch.commit().await()
+                try {
+                    buildSendBatch(conv).commit().await()
+                } catch (firstErr: Exception) {
+                    val isPerm = firstErr is FirebaseFirestoreException &&
+                        firstErr.code == FirebaseFirestoreException.Code.PERMISSION_DENIED
+                    if (isPerm) {
+                        // Resync conversation metadata once in case memberUids changed remotely
+                        val refreshed = runCatching {
+                            convRef.get(Source.SERVER).await().toObject(Conversation::class.java)
+                        }.getOrNull()
+                        if (refreshed != null) {
+                            buildSendBatch(refreshed).commit().await()
+                        } else {
+                            throw firstErr
+                        }
+                    } else {
+                        throw firstErr
+                    }
+                }
+                if (QuotaGuard.isFirestorePaused) {
+                    QuotaGuard.resetFirestore()
+                }
+                if (dao != null) {
+                    withContext(Dispatchers.IO) {
+                        dao.upsert(
+                            CachedMessageEntity.fromDomain(
+                                uid,
+                                optimisticMessage.copy(
+                                    isPendingSync = false,
+                                    syncStatus = SyncStatus.SENT,
+                                    failureReason = null,
+                                )
+                            )
+                        )
+                    }
+                }
             } else {
-                batch.commit()
+                val pendingMsg = optimisticMessage
+                buildSendBatch(conv).commit().addOnFailureListener { err ->
+                    if (QuotaGuard.isQuotaError(err)) QuotaGuard.tripFirestore()
+                    if (dao != null) {
+                        sharedScope.launch {
+                            runCatching {
+                                dao.upsert(
+                                    CachedMessageEntity.fromDomain(
+                                        uid,
+                                        pendingMsg.copy(
+                                            isPendingSync = false,
+                                            syncStatus = SyncStatus.FAILED,
+                                            failureReason = QuotaGuard.friendlyFirestoreMessage(
+                                                err,
+                                                err.localizedMessage ?: "Échec de l'envoi",
+                                            ),
+                                        )
+                                    )
+                                )
+                            }
+                        }
+                    }
+                }
             }
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            val friendly = QuotaGuard.friendlyFirestoreMessage(
+                e,
+                e.localizedMessage ?: "Échec de l'envoi",
+            )
+            if (dao != null && optimisticMessage != null) {
+                runCatching {
+                    withContext(Dispatchers.IO) {
+                        dao.upsert(
+                            CachedMessageEntity.fromDomain(
+                                uid,
+                                optimisticMessage.copy(
+                                    isPendingSync = false,
+                                    syncStatus = SyncStatus.FAILED,
+                                    failureReason = friendly,
+                                )
+                            )
+                        )
+                    }
+                }
+            }
             handleFirestoreError(e, OperationType.WRITE, "$convPath/messages")
-            Result.failure(e)
+            Result.failure(if (QuotaGuard.isQuotaError(e)) IllegalStateException(friendly, e) else e)
         }
     }
 
@@ -1503,6 +2341,20 @@ class ChatRepository(
         }
     }
 
+    private fun isTransientFirestoreError(error: Throwable): Boolean {
+        if (QuotaGuard.isFirestorePaused || QuotaGuard.isQuotaError(error)) {
+            if (QuotaGuard.isQuotaError(error)) QuotaGuard.tripFirestore()
+            return false
+        }
+        val code = generateSequence(error) { it.cause }
+            .filterIsInstance<FirebaseFirestoreException>()
+            .firstOrNull()
+            ?.code
+        return code == FirebaseFirestoreException.Code.UNAVAILABLE ||
+            code == FirebaseFirestoreException.Code.DEADLINE_EXCEEDED ||
+            code == FirebaseFirestoreException.Code.ABORTED
+    }
+
     private fun unwrapAndLogFlowError(
         error: Throwable,
         operationType: OperationType,
@@ -1516,6 +2368,84 @@ class ChatRepository(
         val toLog = firestoreError ?: (error as? Exception)
         if (toLog != null && auth.currentUser?.uid == expectedUid) {
             handleFirestoreError(toLog, operationType, path)
+        }
+    }
+
+    companion object {
+        private const val PRESENCE_THROTTLE_MS = 120_000L
+        private const val PREFETCH_COOLDOWN_MS = 60_000L
+        private val sharedScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        private val sharedFriendRequests = ConcurrentHashMap<String, Flow<*>>()
+        private val sharedCurrentUser = ConcurrentHashMap<String, Flow<*>>()
+        private val sharedDiscoverableUsers = ConcurrentHashMap<String, Flow<*>>()
+        private val sharedConversations = ConcurrentHashMap<String, Flow<*>>()
+        private val sharedBlockedUids = ConcurrentHashMap<String, Flow<*>>()
+        private val lastPresenceByUid = ConcurrentHashMap<String, Pair<Boolean, Long>>()
+        private val lastPrefetchAtByConv = ConcurrentHashMap<String, Long>()
+
+        fun clearSharedListeners() {
+            sharedFriendRequests.clear()
+            sharedCurrentUser.clear()
+            sharedDiscoverableUsers.clear()
+            sharedConversations.clear()
+            sharedBlockedUids.clear()
+            lastPrefetchAtByConv.clear()
+        }
+
+        fun shouldPruneRoomMessages(
+            isFromCache: Boolean,
+            activeIds: List<String>,
+            cachedSyncedCount: Int,
+        ): Boolean {
+            if (isFromCache) {
+                if (activeIds.isEmpty()) return false
+                if (activeIds.size < cachedSyncedCount) return false
+            }
+            return true
+        }
+
+        fun reconcileMessages(
+            remote: List<ChatMessage>,
+            outbox: List<ChatMessage>,
+            limit: Int,
+        ): List<ChatMessage> {
+            val mergedByKey = LinkedHashMap<String, ChatMessage>()
+            remote.forEach { msg ->
+                val key = msg.id.ifBlank { msg.localId }
+                if (key.isNotBlank()) {
+                    val effectiveStatus = if (msg.isPendingSync) SyncStatus.SENDING else SyncStatus.SENT
+                    mergedByKey[key] = msg.copy(
+                        localId = key,
+                        syncStatus = effectiveStatus,
+                        failureReason = null,
+                    )
+                }
+            }
+            outbox.forEach { local ->
+                val key = local.localId.ifBlank { local.id }
+                if (key.isBlank()) return@forEach
+                val existingRemote = mergedByKey[key]
+                if (existingRemote == null) {
+                    mergedByKey[key] = local.copy(
+                        id = local.id.ifBlank { key },
+                        localId = key,
+                    )
+                } else if (existingRemote.isPendingSync && local.syncStatus == SyncStatus.FAILED) {
+                    mergedByKey[key] = local
+                }
+            }
+            val sorted = mergedByKey.values.sortedWith(
+                compareBy<ChatMessage>(
+                    { it.createdAt?.toDate()?.time ?: (Long.MAX_VALUE / 2) },
+                    { it.localId.ifBlank { it.id } },
+                )
+            )
+            val safeLimit = limit.coerceAtLeast(1)
+            return if (sorted.size > safeLimit) {
+                sorted.takeLast(safeLimit)
+            } else {
+                sorted
+            }
         }
     }
 }

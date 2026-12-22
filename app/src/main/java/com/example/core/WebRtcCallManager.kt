@@ -1,9 +1,12 @@
 package com.example.core
 
 import android.content.Context
+import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import org.webrtc.AudioSource
 import org.webrtc.AudioTrack
@@ -26,6 +29,8 @@ import org.webrtc.SurfaceViewRenderer
 import org.webrtc.VideoSource
 import org.webrtc.VideoTrack
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.roundToInt
 
 enum class MicCapturePreset(
     val label: String,
@@ -67,13 +72,30 @@ enum class AudioOutputRoute(val label: String) {
     BLUETOOTH("Casque / Bluetooth"),
 }
 
+enum class CallQualityLevel(val label: String) {
+    EXCELLENT("Excellente"),
+    FAIR("Correcte"),
+    POOR("Faible"),
+    UNKNOWN("Mesure..."),
+}
+
+data class CallQualityState(
+    val level: CallQualityLevel = CallQualityLevel.UNKNOWN,
+    val rttMs: Int? = null,
+    val packetLossPct: Double? = null,
+)
+
 class WebRtcCallManager(
     context: Context,
     private val onLocalIceCandidate: (IceCandidate) -> Unit,
     private val onConnectionStateChanged: (PeerConnection.IceConnectionState) -> Unit,
+    private val onAudioDevicesChanged: ((Boolean) -> Unit)? = null,
 ) {
     private val appContext = context.applicationContext
     val eglBase: EglBase = EglBase.create()
+
+    private val rtcLock = Any()
+    private val disposed = AtomicBoolean(false)
 
     private val peerConnectionFactory: PeerConnectionFactory
     private var peerConnection: PeerConnection? = null
@@ -104,9 +126,11 @@ class WebRtcCallManager(
     private var previousAudioMode: Int = AudioManager.MODE_NORMAL
     private var previousSpeakerState: Boolean = false
     private val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+    private var audioDeviceCallback: AudioDeviceCallback? = null
 
     private val pendingRemoteCandidates = mutableListOf<IceCandidate>()
     private var remoteDescriptionSet = false
+    private var lastAppliedAnswerSdp: String? = null
 
     init {
         ensureFactoryInitialized(appContext)
@@ -117,59 +141,87 @@ class WebRtcCallManager(
     }
 
     fun startSession(isVideo: Boolean) {
-        configureAudioForCall(speakerOn = isVideo)
-        createPeerConnectionIfNeeded()
-        setupLocalAudio(currentPreset)
-        if (isVideo) {
-            setupLocalVideo()
+        if (disposed.get()) return
+        synchronized(rtcLock) {
+            if (disposed.get()) return
+            configureAudioForCall(speakerOn = isVideo)
+            registerAudioDeviceCallback()
+            createPeerConnectionIfNeeded()
+            if (localAudioTrack == null) {
+                setupLocalAudio(currentPreset)
+            }
+            if (isVideo && localVideoTrack == null) {
+                setupLocalVideo()
+            }
         }
     }
 
     fun startGroupSession(isVideo: Boolean) {
-        configureAudioForCall(speakerOn = isVideo)
-        if (localAudioTrack == null) {
-            setupLocalAudio(currentPreset)
-        }
-        if (isVideo && localVideoTrack == null) {
-            setupLocalVideo()
+        if (disposed.get()) return
+        synchronized(rtcLock) {
+            if (disposed.get()) return
+            configureAudioForCall(speakerOn = isVideo)
+            registerAudioDeviceCallback()
+            if (localAudioTrack == null) {
+                setupLocalAudio(currentPreset)
+            }
+            if (isVideo && localVideoTrack == null) {
+                setupLocalVideo()
+            }
         }
     }
 
     fun attachRenderers(local: SurfaceViewRenderer?, remote: SurfaceViewRenderer?) {
-        localRenderer = local
-        remoteRenderer = remote
-        if (local != null) {
-            localVideoTrack?.addSink(local)
-        }
-        if (remote != null) {
-            remoteVideoTrack?.addSink(remote)
+        if (disposed.get()) return
+        synchronized(rtcLock) {
+            if (disposed.get()) return
+            localRenderer?.let { old -> runCatching { localVideoTrack?.removeSink(old) } }
+            remoteRenderer?.let { old -> runCatching { remoteVideoTrack?.removeSink(old) } }
+            localRenderer = local
+            remoteRenderer = remote
+            if (local != null) {
+                runCatching { localVideoTrack?.addSink(local) }
+            }
+            if (remote != null) {
+                runCatching { remoteVideoTrack?.addSink(remote) }
+            }
         }
     }
 
     fun attachLocalRenderer(local: SurfaceViewRenderer?) {
-        localRenderer = local
-        if (local != null) {
-            localVideoTrack?.addSink(local)
+        if (disposed.get()) return
+        synchronized(rtcLock) {
+            if (disposed.get()) return
+            localRenderer?.let { old -> runCatching { localVideoTrack?.removeSink(old) } }
+            localRenderer = local
+            if (local != null) {
+                runCatching { localVideoTrack?.addSink(local) }
+            }
         }
     }
 
     fun attachGroupRemoteRenderer(remoteUid: String, renderer: SurfaceViewRenderer?) {
+        if (disposed.get()) return
         if (renderer == null) {
             groupRemoteRenderers.remove(remoteUid)?.let { old ->
-                groupRemoteVideoTracks[remoteUid]?.removeSink(old)
+                runCatching { groupRemoteVideoTracks[remoteUid]?.removeSink(old) }
             }
             return
         }
+        groupRemoteRenderers[remoteUid]?.let { old ->
+            runCatching { groupRemoteVideoTracks[remoteUid]?.removeSink(old) }
+        }
         groupRemoteRenderers[remoteUid] = renderer
-        groupRemoteVideoTracks[remoteUid]?.addSink(renderer)
+        runCatching { groupRemoteVideoTracks[remoteUid]?.addSink(renderer) }
     }
 
     fun createOffer(onOfferCreated: (String) -> Unit) {
+        if (disposed.get()) return
         val pc = peerConnection ?: return
         val constraints = MediaConstraints()
         pc.createOffer(object : SdpObserver {
             override fun onCreateSuccess(desc: SessionDescription?) {
-                if (desc == null) return
+                if (desc == null || disposed.get()) return
                 pc.setLocalDescription(NoOpSdpObserver(), desc)
                 onOfferCreated(desc.description)
             }
@@ -182,15 +234,19 @@ class WebRtcCallManager(
     }
 
     fun handleOfferAndCreateAnswer(offerSdp: String, onAnswerCreated: (String) -> Unit) {
+        if (disposed.get()) return
         val pc = peerConnection ?: return
         val offerDesc = SessionDescription(SessionDescription.Type.OFFER, offerSdp)
         pc.setRemoteDescription(object : SdpObserver {
             override fun onSetSuccess() {
-                remoteDescriptionSet = true
-                flushPendingCandidates()
+                if (disposed.get()) return
+                synchronized(rtcLock) {
+                    remoteDescriptionSet = true
+                    flushPendingCandidates()
+                }
                 pc.createAnswer(object : SdpObserver {
                     override fun onCreateSuccess(answerDesc: SessionDescription?) {
-                        if (answerDesc == null) return
+                        if (answerDesc == null || disposed.get()) return
                         pc.setLocalDescription(NoOpSdpObserver(), answerDesc)
                         onAnswerCreated(answerDesc.description)
                     }
@@ -210,13 +266,18 @@ class WebRtcCallManager(
     }
 
     fun setRemoteAnswer(answerSdp: String) {
+        if (disposed.get()) return
         val pc = peerConnection ?: return
-        if (remoteDescriptionSet) return
+        if (lastAppliedAnswerSdp == answerSdp) return
+        lastAppliedAnswerSdp = answerSdp
         val answerDesc = SessionDescription(SessionDescription.Type.ANSWER, answerSdp)
         pc.setRemoteDescription(object : SdpObserver {
             override fun onSetSuccess() {
-                remoteDescriptionSet = true
-                flushPendingCandidates()
+                if (disposed.get()) return
+                synchronized(rtcLock) {
+                    remoteDescriptionSet = true
+                    flushPendingCandidates()
+                }
             }
             override fun onCreateSuccess(desc: SessionDescription?) = Unit
             override fun onCreateFailure(err: String?) = Unit
@@ -227,11 +288,102 @@ class WebRtcCallManager(
     }
 
     fun addRemoteIceCandidate(sdpMid: String, sdpMLineIndex: Int, candidateStr: String) {
+        if (disposed.get()) return
         val candidate = IceCandidate(sdpMid, sdpMLineIndex, candidateStr)
-        if (remoteDescriptionSet) {
-            peerConnection?.addIceCandidate(candidate)
-        } else {
-            pendingRemoteCandidates.add(candidate)
+        synchronized(rtcLock) {
+            if (disposed.get()) return
+            if (remoteDescriptionSet) {
+                peerConnection?.addIceCandidate(candidate)
+            } else {
+                pendingRemoteCandidates.add(candidate)
+            }
+        }
+    }
+
+    fun restartIce(
+        onNewOffer: (String) -> Unit,
+        onMeshOffer: ((remoteUid: String, offerSdp: String) -> Unit)? = null,
+    ) {
+        if (disposed.get()) return
+        val pc = peerConnection
+        if (pc != null) {
+            runCatching {
+                val constraints = MediaConstraints().apply {
+                    mandatory.add(MediaConstraints.KeyValuePair("IceRestart", "true"))
+                }
+                pc.restartIce()
+                pc.createOffer(object : SdpObserver {
+                    override fun onCreateSuccess(desc: SessionDescription?) {
+                        if (desc == null || disposed.get()) return
+                        pc.setLocalDescription(NoOpSdpObserver(), desc)
+                        onNewOffer(desc.description)
+                    }
+                    override fun onSetSuccess() = Unit
+                    override fun onCreateFailure(err: String?) = Unit
+                    override fun onSetFailure(err: String?) = Unit
+                }, constraints)
+            }
+        }
+        if (onMeshOffer != null) {
+            groupPeers.forEach { (remoteUid, meshPc) ->
+                runCatching {
+                    val constraints = MediaConstraints().apply {
+                        mandatory.add(MediaConstraints.KeyValuePair("IceRestart", "true"))
+                    }
+                    meshPc.restartIce()
+                    meshPc.createOffer(object : SdpObserver {
+                        override fun onCreateSuccess(desc: SessionDescription?) {
+                            if (desc == null || disposed.get()) return
+                            meshPc.setLocalDescription(NoOpSdpObserver(), desc)
+                            onMeshOffer(remoteUid, desc.description)
+                        }
+                        override fun onSetSuccess() = Unit
+                        override fun onCreateFailure(err: String?) = Unit
+                        override fun onSetFailure(err: String?) = Unit
+                    }, constraints)
+                }
+            }
+        }
+    }
+
+    fun sampleCallQuality(onResult: (CallQualityState) -> Unit) {
+        if (disposed.get()) return
+        val pc = peerConnection ?: groupPeers.values.firstOrNull() ?: return
+        runCatching {
+            pc.getStats { report ->
+                if (disposed.get()) return@getStats
+                var bestRttMs: Int? = null
+                var totalReceived = 0L
+                var totalLost = 0L
+                report.statsMap.values.forEach { stats ->
+                    when (stats.type) {
+                        "candidate-pair" -> {
+                            val state = stats.members["state"] as? String
+                            val nominated = stats.members["nominated"] as? Boolean == true
+                            val rttSec = (stats.members["currentRoundTripTime"] as? Number)?.toDouble()
+                            if (rttSec != null && (nominated || state == "succeeded")) {
+                                bestRttMs = (rttSec * 1000.0).roundToInt().coerceAtLeast(1)
+                            }
+                        }
+                        "inbound-rtp" -> {
+                            val rx = (stats.members["packetsReceived"] as? Number)?.toLong() ?: 0L
+                            val lost = (stats.members["packetsLost"] as? Number)?.toLong() ?: 0L
+                            totalReceived += rx.coerceAtLeast(0L)
+                            totalLost += lost.coerceAtLeast(0L)
+                        }
+                    }
+                }
+                val denom = totalReceived + totalLost
+                val lossPct = if (denom > 0L) (totalLost.toDouble() / denom.toDouble()) * 100.0 else null
+                val level = classifyCallQuality(bestRttMs, lossPct)
+                onResult(
+                    CallQualityState(
+                        level = level,
+                        rttMs = bestRttMs,
+                        packetLossPct = lossPct,
+                    )
+                )
+            }
         }
     }
 
@@ -480,53 +632,65 @@ class WebRtcCallManager(
     // endregion
 
     fun dispose() {
-        try {
-            localRenderer?.let { r -> localVideoTrack?.removeSink(r) }
-            remoteRenderer?.let { r -> remoteVideoTrack?.removeSink(r) }
-            groupRemoteRenderers.forEach { (uid, r) ->
-                groupRemoteVideoTracks[uid]?.removeSink(r)
-            }
-        } catch (_: Exception) {
-        }
-        groupRemoteRenderers.clear()
-        groupRemoteVideoTracks.clear()
-        groupPendingCandidates.clear()
-        groupRemoteDescSet.clear()
-        groupPeers.values.forEach { pc ->
+        if (!disposed.compareAndSet(false, true)) return
+        synchronized(rtcLock) {
+            unregisterAudioDeviceCallback()
             try {
-                pc.close()
-                pc.dispose()
+                localRenderer?.let { r -> localVideoTrack?.removeSink(r) }
+                remoteRenderer?.let { r -> remoteVideoTrack?.removeSink(r) }
+                groupRemoteRenderers.forEach { (uid, r) ->
+                    groupRemoteVideoTracks[uid]?.removeSink(r)
+                }
             } catch (_: Exception) {
             }
-        }
-        groupPeers.clear()
+            localRenderer = null
+            remoteRenderer = null
+            groupRemoteRenderers.clear()
+            groupRemoteVideoTracks.clear()
+            groupPendingCandidates.clear()
+            groupRemoteDescSet.clear()
+            groupPeers.values.forEach { pc ->
+                try {
+                    pc.close()
+                    pc.dispose()
+                } catch (_: Exception) {
+                }
+            }
+            groupPeers.clear()
 
-        try {
-            videoCapturer?.stopCapture()
-        } catch (_: Exception) {
+            try {
+                videoCapturer?.stopCapture()
+            } catch (_: Exception) {
+            }
+            try {
+                videoCapturer?.dispose()
+            } catch (_: Exception) {
+            }
+            videoCapturer = null
+            try {
+                surfaceTextureHelper?.dispose()
+            } catch (_: Exception) {
+            }
+            surfaceTextureHelper = null
+            try {
+                localVideoTrack?.dispose()
+                videoSource?.dispose()
+                localAudioTrack?.dispose()
+                audioSource?.dispose()
+                peerConnection?.close()
+                peerConnection?.dispose()
+                peerConnectionFactory.dispose()
+                eglBase.release()
+            } catch (_: Exception) {
+            }
+            peerConnection = null
+            localVideoTrack = null
+            remoteVideoTrack = null
+            localAudioTrack = null
+            audioSource = null
+            videoSource = null
+            restoreAudio()
         }
-        try {
-            videoCapturer?.dispose()
-        } catch (_: Exception) {
-        }
-        videoCapturer = null
-        try {
-            surfaceTextureHelper?.dispose()
-        } catch (_: Exception) {
-        }
-        surfaceTextureHelper = null
-        try {
-            localVideoTrack?.dispose()
-            videoSource?.dispose()
-            localAudioTrack?.dispose()
-            audioSource?.dispose()
-            peerConnection?.close()
-            peerConnection?.dispose()
-            peerConnectionFactory.dispose()
-            eglBase.release()
-        } catch (_: Exception) {
-        }
-        restoreAudio()
     }
 
     private fun flushPendingCandidates() {
@@ -544,12 +708,10 @@ class WebRtcCallManager(
     }
 
     private fun buildIceConfig(): PeerConnection.RTCConfiguration {
-        val iceServers = listOf(
-            PeerConnection.IceServer.builder("stun:stun.l.google.com:19302").createIceServer(),
-            PeerConnection.IceServer.builder("stun:stun1.l.google.com:19302").createIceServer(),
-        )
-        return PeerConnection.RTCConfiguration(iceServers).apply {
+        // Direct peer-to-peer WebRTC without external STUN/TURN servers or credentials.
+        return PeerConnection.RTCConfiguration(emptyList()).apply {
             sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
+            continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_CONTINUALLY
         }
     }
 
@@ -689,6 +851,32 @@ class WebRtcCallManager(
         }
     }
 
+    private fun registerAudioDeviceCallback() {
+        val am = audioManager ?: return
+        if (audioDeviceCallback != null) return
+        val cb = object : AudioDeviceCallback() {
+            override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
+                onAudioDevicesChanged?.invoke(isExternalHeadsetAvailable())
+            }
+
+            override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) {
+                onAudioDevicesChanged?.invoke(isExternalHeadsetAvailable())
+            }
+        }
+        audioDeviceCallback = cb
+        runCatching {
+            am.registerAudioDeviceCallback(cb, Handler(Looper.getMainLooper()))
+        }
+    }
+
+    private fun unregisterAudioDeviceCallback() {
+        val cb = audioDeviceCallback ?: return
+        audioDeviceCallback = null
+        runCatching {
+            audioManager?.unregisterAudioDeviceCallback(cb)
+        }
+    }
+
     private fun restoreAudio() {
         try {
             val am = audioManager ?: return
@@ -714,10 +902,21 @@ class WebRtcCallManager(
         override fun onSetFailure(err: String?) = Unit
     }
 
-    private companion object {
-        const val TAG = "WebRtcCallManager"
+    companion object {
+        private const val TAG = "WebRtcCallManager"
         @Volatile
         private var initialized = false
+
+        fun classifyCallQuality(rttMs: Int?, packetLossPct: Double?): CallQualityLevel {
+            if (rttMs == null && packetLossPct == null) return CallQualityLevel.UNKNOWN
+            val rtt = rttMs ?: 0
+            val loss = packetLossPct ?: 0.0
+            return when {
+                rtt <= 150 && loss < 2.0 -> CallQualityLevel.EXCELLENT
+                rtt <= 350 && loss < 6.0 -> CallQualityLevel.FAIR
+                else -> CallQualityLevel.POOR
+            }
+        }
 
         fun ensureFactoryInitialized(context: Context) {
             if (initialized) return

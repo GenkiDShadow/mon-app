@@ -35,6 +35,7 @@ import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Lightbulb
+import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Verified
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -79,6 +80,7 @@ import com.example.R
 import com.example.model.AppSuggestion
 import com.example.model.SuggestionCategory
 import com.example.model.UiState
+import com.example.ui.components.SuggestionListSkeleton
 import com.example.ui.theme.YamiEmeraldOnline
 import com.example.ui.theme.YamiErrorRed
 import com.example.ui.theme.YamiTextPrimary
@@ -310,32 +312,59 @@ fun SuggestionsScreen(
                                     }
                                 }
 
-                                Button(
-                                    onClick = viewModel::generateGeminiPrompt,
-                                    enabled = selectedSuggestions.isNotEmpty() && !isGeneratingPrompt,
-                                    colors = ButtonDefaults.buttonColors(containerColor = primary),
-                                    shape = RoundedCornerShape(14.dp),
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .height(48.dp)
-                                        .testTag("generate_suggestions_prompt_button"),
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.fillMaxWidth(),
                                 ) {
+                                    Button(
+                                        onClick = viewModel::generateGeminiPrompt,
+                                        enabled = selectedSuggestions.isNotEmpty() && !isGeneratingPrompt,
+                                        colors = ButtonDefaults.buttonColors(containerColor = primary),
+                                        shape = RoundedCornerShape(14.dp),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(48.dp)
+                                            .testTag("generate_suggestions_prompt_button"),
+                                    ) {
+                                        if (isGeneratingPrompt) {
+                                            CircularProgressIndicator(
+                                                color = Color.White,
+                                                strokeWidth = 2.dp,
+                                                modifier = Modifier.size(18.dp),
+                                            )
+                                            Spacer(modifier = Modifier.width(10.dp))
+                                            Text("Gemini rédige...", color = Color.White, maxLines = 1)
+                                        } else {
+                                            Icon(Icons.Rounded.AutoAwesome, contentDescription = null, tint = Color.White)
+                                            Spacer(modifier = Modifier.width(8.dp))
+                                            Text(
+                                                text = stringResource(R.string.suggestions_generate_prompt),
+                                                color = Color.White,
+                                                fontWeight = FontWeight.SemiBold,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                    }
+
                                     if (isGeneratingPrompt) {
-                                        CircularProgressIndicator(
-                                            color = Color.White,
-                                            strokeWidth = 2.dp,
-                                            modifier = Modifier.size(18.dp),
-                                        )
-                                        Spacer(modifier = Modifier.width(10.dp))
-                                        Text("Gemini rédige le prompt...", color = Color.White)
-                                    } else {
-                                        Icon(Icons.Rounded.AutoAwesome, contentDescription = null, tint = Color.White)
-                                        Spacer(modifier = Modifier.width(8.dp))
-                                        Text(
-                                            text = stringResource(R.string.suggestions_generate_prompt),
-                                            color = Color.White,
-                                            fontWeight = FontWeight.SemiBold,
-                                        )
+                                        OutlinedButton(
+                                            onClick = viewModel::cancelPromptGeneration,
+                                            shape = RoundedCornerShape(14.dp),
+                                            modifier = Modifier
+                                                .height(48.dp)
+                                                .testTag("cancel_suggestions_prompt_button"),
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Stop,
+                                                contentDescription = "Arrêter",
+                                                tint = YamiErrorRed,
+                                                modifier = Modifier.size(18.dp),
+                                            )
+                                            Spacer(modifier = Modifier.width(4.dp))
+                                            Text("Arrêter", color = YamiErrorRed, fontWeight = FontWeight.SemiBold)
+                                        }
                                     }
                                 }
 
@@ -520,12 +549,7 @@ fun SuggestionsScreen(
                 when (val state = suggestionsState) {
                     is UiState.Loading -> {
                         item(key = "suggestions_loading") {
-                            Box(
-                                contentAlignment = Alignment.Center,
-                                modifier = Modifier.fillMaxWidth().padding(28.dp),
-                            ) {
-                                CircularProgressIndicator(color = primary)
-                            }
+                            SuggestionListSkeleton()
                         }
                     }
 

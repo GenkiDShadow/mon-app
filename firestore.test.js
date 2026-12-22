@@ -693,6 +693,194 @@ test("Conversation pin/archive/unread, Sekai friend mentions, AI isolation & Sta
   );
 });
 
+test("Private user fcmTokens are strictly owner-only and rejected on public user_directory", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const now = pastDate();
+
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).set({
+      uid: ALICE_UID,
+      displayName: "Alice",
+      fcmTokens: ["fcm_token_alice_1"],
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).update({
+      fcmTokens: ["fcm_token_alice_2", "fcm_token_alice_1"],
+      updatedAt: pastDate(1000),
+    })
+  );
+
+  // Oversized list (> 10 tokens) must fail
+  await assertFails(
+    aliceDb.collection("users").doc(ALICE_UID).update({
+      fcmTokens: Array.from({ length: 11 }, (_, i) => `tok_${i}`),
+      updatedAt: pastDate(1000),
+    })
+  );
+
+  // Cross-user read/write on private /users/{uid} must fail
+  await assertFails(bobDb.collection("users").doc(ALICE_UID).get());
+  await assertFails(
+    bobDb.collection("users").doc(ALICE_UID).update({
+      fcmTokens: ["spoof_token"],
+      updatedAt: pastDate(1000),
+    })
+  );
+
+  // Public directory must never accept fcmTokens
+  await assertFails(
+    aliceDb.collection("user_directory").doc(ALICE_UID).set({
+      uid: ALICE_UID,
+      displayName: "Alice",
+      searchName: "alice",
+      handle: "@alice",
+      discoverable: true,
+      fcmTokens: ["leak_attempt"],
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+});
+
+test("Private user blockedUids are strictly owner-only, capped at 200, and rejected on user_directory", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const now = pastDate();
+
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).set({
+      uid: ALICE_UID,
+      displayName: "Alice",
+      blockedUids: [BOB_UID],
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).update({
+      blockedUids: [],
+      updatedAt: pastDate(1000),
+    })
+  );
+
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).update({
+      blockedUids: Array.from({ length: 200 }, (_, i) => `blk_${i}`),
+      updatedAt: pastDate(1000),
+    })
+  );
+  await assertFails(
+    aliceDb.collection("users").doc(ALICE_UID).update({
+      blockedUids: Array.from({ length: 201 }, (_, i) => `blk_${i}`),
+      updatedAt: pastDate(1000),
+    })
+  );
+
+  await assertFails(bobDb.collection("users").doc(ALICE_UID).get());
+  await assertFails(
+    bobDb.collection("users").doc(ALICE_UID).update({
+      blockedUids: [],
+      updatedAt: pastDate(1000),
+    })
+  );
+
+  await assertFails(
+    aliceDb.collection("user_directory").doc(ALICE_UID).set({
+      uid: ALICE_UID,
+      displayName: "Alice",
+      searchName: "alice",
+      handle: "@alice",
+      discoverable: true,
+      blockedUids: [BOB_UID],
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+});
+
+test("Silent message deletion allows sender to delete own message and refresh conversation preview", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const now = pastDate();
+
+  await assertSucceeds(
+    aliceDb.collection("conversations").doc("dm_alice_bob").set({
+      type: "DIRECT",
+      title: "Bob",
+      memberUids: [ALICE_UID, BOB_UID],
+      createdBy: ALICE_UID,
+      lastMessageText: "Secret",
+      lastMessageSenderName: "Alice",
+      lastMessageSenderId: ALICE_UID,
+      lastMessageAt: now,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  await assertSucceeds(
+    bobDb.collection("conversations").doc("dm_alice_bob").collection("messages").doc("msg_bob").set({
+      conversationId: "dm_alice_bob",
+      senderId: BOB_UID,
+      senderName: "Bob",
+      senderType: "USER",
+      text: "Salut",
+      memberUids: [ALICE_UID, BOB_UID],
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  await assertSucceeds(
+    aliceDb.collection("conversations").doc("dm_alice_bob").collection("messages").doc("msg_alice").set({
+      conversationId: "dm_alice_bob",
+      senderId: ALICE_UID,
+      senderName: "Alice",
+      senderType: "USER",
+      text: "Secret",
+      memberUids: [ALICE_UID, BOB_UID],
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  await assertSucceeds(
+    aliceDb.collection("conversations").doc("dm_alice_bob").collection("messages").doc("msg_alice").delete()
+  );
+  await assertSucceeds(
+    aliceDb.collection("conversations").doc("dm_alice_bob").update({
+      lastMessageText: "Salut",
+      lastMessageSenderName: "Bob",
+      lastMessageSenderId: BOB_UID,
+      lastMessageAt: pastDate(2000),
+      updatedAt: pastDate(1000),
+    })
+  );
+
+  await assertSucceeds(
+    aliceDb.collection("conversations").doc("dm_alice_bob").collection("messages").doc("msg_alice_2").set({
+      conversationId: "dm_alice_bob",
+      senderId: ALICE_UID,
+      senderName: "Alice",
+      senderType: "USER",
+      text: "Encore",
+      memberUids: [ALICE_UID, BOB_UID],
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+  await assertFails(
+    bobDb.collection("conversations").doc("dm_alice_bob").collection("messages").doc("msg_alice_2").delete()
+  );
+});
+
+
 
 
 

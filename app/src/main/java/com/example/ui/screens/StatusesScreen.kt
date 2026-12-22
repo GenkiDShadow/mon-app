@@ -100,6 +100,7 @@ import com.example.model.FriendStatus
 import com.example.model.UiState
 import com.example.model.UserDirectoryEntry
 import com.example.ui.components.Base64ImagePreview
+import com.example.ui.components.FeedCardSkeleton
 import com.example.ui.components.FullscreenImageDialog
 import com.example.ui.components.YamiAvatar
 import com.example.ui.theme.YamiEmeraldOnline
@@ -229,9 +230,7 @@ fun StatusesScreen(
 
             when (val state = statusesState) {
                 is UiState.Loading -> {
-                    Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
-                        CircularProgressIndicator(color = primary)
-                    }
+                    FeedCardSkeleton(modifier = Modifier.widthIn(max = 840.dp))
                 }
                 is UiState.Error -> {
                     Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize().padding(24.dp)) {

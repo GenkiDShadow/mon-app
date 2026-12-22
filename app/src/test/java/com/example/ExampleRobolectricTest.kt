@@ -122,4 +122,71 @@ class ExampleRobolectricTest {
     }
     assertEquals(listOf("c2", "c1"), sorted.map { it.id })
   }
+
+  @Test
+  fun `chess clock JSON round-trip preserves time control and remaining clocks`() {
+    val players = listOf("u1", "u2")
+    val names = mapOf("u1" to "Alice", "u2" to "Bob")
+    val initial = ChessEngine.parseChess(
+      ChessEngine.initialChessJson(aiElo = 0, mode = "PVP", timeControlSeconds = 180)
+    )
+    assertTrue(initial.hasClock)
+    assertEquals(180, initial.timeControlSeconds)
+    assertEquals(180_000L, initial.whiteTimeMs)
+    assertEquals(180_000L, initial.blackTimeMs)
+    assertEquals(0L, initial.lastMoveTimestampMs)
+
+    val t0 = 2_000_000L
+    val (afterW1, _, _) = ChessEngine.makeMove(initial, players, names, 52, 36, 'Q', nowMs = t0)
+    val t1 = t0 + 12_000L
+    val (afterB1, _, _) = ChessEngine.makeMove(afterW1, players, names, 12, 28, 'Q', nowMs = t1)
+    val reparsed = ChessEngine.parseChess(ChessEngine.encodeChess(afterB1))
+    assertEquals(180, reparsed.timeControlSeconds)
+    assertEquals(180_000L, reparsed.whiteTimeMs)
+    assertEquals(168_000L, reparsed.blackTimeMs)
+    assertEquals(t1, reparsed.lastMoveTimestampMs)
+  }
+
+  @Test
+  fun `ludo JSON round-trip preserves tokens dice and capture extra turn`() {
+    val players = listOf("p0", "p1")
+    val names = mapOf("p0" to "Alice", "p1" to "Bob")
+    val initial = GameEngine.parseLudo(GameEngine.initialLudoJson(players), players)
+    assertEquals(0, initial.dice)
+    assertEquals(listOf(-1, -1, -1, -1), initial.tokens["p0"])
+
+    val setup = initial.copy(
+      tokens = mapOf("p0" to listOf(10, -1, -1, -1), "p1" to listOf(1, -1, -1, -1)),
+      dice = 4,
+      hasRolled = true,
+    )
+    val (afterCapture, nextTurn, _) = GameEngine.moveLudoToken(setup, players, names, 0, 0)
+    assertEquals(0, nextTurn)
+
+    val reparsed = GameEngine.parseLudo(GameEngine.encodeLudo(afterCapture), players)
+    assertEquals(listOf(14, -1, -1, -1), reparsed.tokens["p0"])
+    assertEquals(listOf(-1, -1, -1, -1), reparsed.tokens["p1"])
+    assertEquals(0, reparsed.dice)
+    assertTrue(!reparsed.hasRolled)
+  }
+
+  @Test
+  fun `ludo parseLudo handles malformed JSON and clamps out-of-range values`() {
+    val players = listOf("p0", "p1")
+    val malformed = GameEngine.parseLudo("{not valid json", players)
+    assertEquals(listOf(-1, -1, -1, -1), malformed.tokens["p0"])
+    assertEquals(0, malformed.dice)
+    assertTrue(!malformed.hasRolled)
+
+    val dirtyJson = """{"tokens":{"p0":[-99,12,56,999]},"dice":42,"hasRolled":true,"lastEvent":"test"}"""
+    val clamped = GameEngine.parseLudo(dirtyJson, players)
+    assertEquals(listOf(-1, 12, 56, 56), clamped.tokens["p0"])
+    assertEquals(6, clamped.dice)
+    assertTrue(clamped.hasRolled)
+
+    val invalidHasRolled = """{"tokens":{"p0":[0,0,0,0]},"dice":0,"hasRolled":true}"""
+    val sanitized = GameEngine.parseLudo(invalidHasRolled, players)
+    assertEquals(0, sanitized.dice)
+    assertTrue(!sanitized.hasRolled)
+  }
 }

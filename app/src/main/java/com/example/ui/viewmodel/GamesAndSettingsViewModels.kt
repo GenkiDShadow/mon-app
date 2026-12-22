@@ -5,6 +5,8 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.core.ChessEngine
 import com.example.core.GameEngine
+import com.example.core.ChatBackgroundStyle
+import com.example.core.QuotaGuard
 import com.example.core.SettingsPreferences
 import com.example.core.YamiAccentTheme
 import com.example.core.YamiUserSettings
@@ -44,6 +46,9 @@ class GroupGamesViewModel(
     val error: StateFlow<String?> = _error.asStateFlow()
 
     private val optimisticGames = MutableStateFlow<Map<String, GroupGame>>(emptyMap())
+    private val optimisticBaseStates = mutableMapOf<String, String>()
+    private val ludoActionsInFlight = mutableSetOf<String>()
+    private val chessMovesInFlight = mutableSetOf<String>()
     private var aiChessJob: Job? = null
     private var lastAiMoveSignature: String? = null
 
@@ -62,22 +67,28 @@ class GroupGamesViewModel(
             } else {
                 remoteGames.map { remote ->
                     val local = localOverrides[remote.id] ?: return@map remote
-                    if (remote.parsedGameType == GameType.CHESS && local.parsedGameType == GameType.CHESS) {
-                        val remoteState = ChessEngine.parseChess(remote.stateJson)
-                        val localState = ChessEngine.parseChess(local.stateJson)
-                        val isRemoteRematchFresh =
-                            localState.moves.isEmpty() && remoteState.moves.isEmpty() && remote.status == local.status
-                        val isRemoteAheadOrSynced =
-                            remoteState.moves.size > localState.moves.size ||
-                                (remoteState.moves.size == localState.moves.size && remote.status == local.status)
-                        if (isRemoteRematchFresh || isRemoteAheadOrSynced) {
-                            optimisticGames.update { it - remote.id }
-                            remote
-                        } else {
-                            local
+                    when {
+                        remote.parsedGameType == GameType.CHESS && local.parsedGameType == GameType.CHESS -> {
+                            val remoteState = ChessEngine.parseChess(remote.stateJson)
+                            val localState = ChessEngine.parseChess(local.stateJson)
+                            val isRemoteRematchFresh =
+                                localState.moves.isEmpty() && remoteState.moves.isEmpty() && remote.status == local.status
+                            val isRemoteAheadOrSynced =
+                                remoteState.moves.size > localState.moves.size ||
+                                    (remoteState.moves.size == localState.moves.size && remote.status == local.status)
+                            if (isRemoteRematchFresh || isRemoteAheadOrSynced) remote else local
                         }
-                    } else {
-                        remote
+                        remote.parsedGameType == GameType.LUDO && local.parsedGameType == GameType.LUDO -> {
+                            val baseJson = optimisticBaseStates[remote.id]
+                            val remoteChangedFromBase = baseJson != null && remote.stateJson != baseJson
+                            val remoteSynced = remote.stateJson == local.stateJson && remote.status == local.status
+                            if (remoteSynced || remoteChangedFromBase || remote.parsedStatus == GameStatus.FINISHED) {
+                                remote
+                            } else {
+                                local
+                            }
+                        }
+                        else -> remote
                     }
                 }
             }
@@ -90,11 +101,18 @@ class GroupGamesViewModel(
         hostName: String,
         memberUids: List<String>,
         ticTacToeGridSize: Int = 3,
+        chessTimeControlSeconds: Int = 0,
     ) {
         viewModelScope.launch {
             _busy.value = true
-            repo.createGroupGame(conversationId, type, hostName, memberUids, ticTacToeGridSize)
-                .onFailure { _error.value = it.localizedMessage ?: "Impossible de créer la partie." }
+            repo.createGroupGame(
+                conversationId = conversationId,
+                gameType = type,
+                hostName = hostName,
+                memberUids = memberUids,
+                ticTacToeGridSize = ticTacToeGridSize,
+                chessTimeControlSeconds = chessTimeControlSeconds,
+            ).onFailure { _error.value = it.localizedMessage ?: "Impossible de créer la partie." }
             _busy.value = false
         }
     }
@@ -103,6 +121,7 @@ class GroupGamesViewModel(
         hostName: String,
         memberUids: List<String>,
         eloLevel: Int,
+        timeControlSeconds: Int = 0,
     ) {
         val normalizedElo = when {
             eloLevel <= 400 -> 400
@@ -118,6 +137,7 @@ class GroupGamesViewModel(
                 memberUids = memberUids,
                 chessAiElo = normalizedElo,
                 chessMode = "AI_LOCAL",
+                chessTimeControlSeconds = timeControlSeconds,
             ).onFailure {
                 _error.value = it.localizedMessage ?: "Impossible de créer la partie contre l'IA locale."
             }
@@ -128,6 +148,7 @@ class GroupGamesViewModel(
     fun createPassAndPlayChessGame(
         hostName: String,
         memberUids: List<String>,
+        timeControlSeconds: Int = 0,
     ) {
         viewModelScope.launch {
             _busy.value = true
@@ -138,6 +159,7 @@ class GroupGamesViewModel(
                 memberUids = memberUids,
                 chessAiElo = 0,
                 chessMode = "PASS_AND_PLAY",
+                chessTimeControlSeconds = timeControlSeconds,
             ).onFailure {
                 _error.value = it.localizedMessage ?: "Impossible de créer la partie Passe-et-Joue."
             }
@@ -174,6 +196,7 @@ class GroupGamesViewModel(
                 playerNames = nextNames,
                 currentTurnIndex = 0,
                 stateJson = nextState,
+                expectedStatus = game.parsedStatus,
             ).onFailure { _error.value = it.localizedMessage ?: "Impossible de rejoindre." }
         }
     }
@@ -190,6 +213,7 @@ class GroupGamesViewModel(
             GameType.CHESS -> ChessEngine.initialChessJson(
                 aiElo = parsedChess?.aiElo ?: 0,
                 mode = parsedChess?.mode ?: "PVP",
+                timeControlSeconds = parsedChess?.timeControlSeconds ?: 0,
             )
             GameType.UNDERCOVER -> GameEngine.initialUndercoverJson(game.playerUids)
             GameType.TIC_TAC_TOE -> GameEngine.initialTicTacToeJson(GameEngine.parseTicTacToe(game.stateJson).gridSize)
@@ -204,6 +228,7 @@ class GroupGamesViewModel(
                 playerNames = game.playerNames,
                 currentTurnIndex = 0,
                 stateJson = initialJson,
+                expectedStatus = game.parsedStatus,
             ).onFailure { _error.value = it.localizedMessage ?: "Impossible de lancer la partie." }
         }
     }
@@ -220,6 +245,9 @@ class GroupGamesViewModel(
         }
         if (!canAct) return
 
+        val moveLockKey = "${liveGame.id}:${parsed.moves.size}:$fromSq:$toSq"
+        if (!chessMovesInFlight.add(moveLockKey)) return
+
         val (nextState, nextTurnIdx, winner) = ChessEngine.makeMove(
             state = parsed,
             playerUids = liveGame.playerUids,
@@ -227,8 +255,12 @@ class GroupGamesViewModel(
             fromSq = fromSq,
             toSq = toSq,
             promotionChoice = promotion,
+            nowMs = System.currentTimeMillis(),
         )
-        if (nextState == parsed) return
+        if (nextState == parsed) {
+            chessMovesInFlight.remove(moveLockKey)
+            return
+        }
 
         val encoded = ChessEngine.encodeChess(nextState)
         val nextStatus = if (nextState.isFinished()) GameStatus.FINISHED else GameStatus.PLAYING
@@ -241,21 +273,27 @@ class GroupGamesViewModel(
         optimisticGames.update { it + (liveGame.id to updatedSnapshot) }
 
         viewModelScope.launch {
-            repo.updateGroupGame(
-                conversationId = conversationId,
-                gameId = liveGame.id,
-                status = nextStatus,
-                playerUids = liveGame.playerUids,
-                playerNames = liveGame.playerNames,
-                currentTurnIndex = nextTurnIdx,
-                stateJson = encoded,
-                winnerName = winner,
-            ).onSuccess {
-                triggerAiChessIfPending(updatedSnapshot)
-            }.onFailure { err ->
-                lastAiMoveSignature = null
-                optimisticGames.update { it - liveGame.id }
-                _error.value = err.localizedMessage ?: "Coup impossible."
+            try {
+                repo.updateGroupGame(
+                    conversationId = conversationId,
+                    gameId = liveGame.id,
+                    status = nextStatus,
+                    playerUids = liveGame.playerUids,
+                    playerNames = liveGame.playerNames,
+                    currentTurnIndex = nextTurnIdx,
+                    stateJson = encoded,
+                    winnerName = winner,
+                    expectedTurnIndex = liveGame.currentTurnIndex,
+                    expectedStatus = GameStatus.PLAYING,
+                ).onSuccess {
+                    triggerAiChessIfPending(updatedSnapshot)
+                }.onFailure { err ->
+                    lastAiMoveSignature = null
+                    optimisticGames.update { it - liveGame.id }
+                    _error.value = err.localizedMessage ?: "Coup impossible."
+                }
+            } finally {
+                chessMovesInFlight.remove(moveLockKey)
             }
         }
     }
@@ -305,6 +343,7 @@ class GroupGamesViewModel(
                     fromSq = chosenMove.from,
                     toSq = chosenMove.to,
                     promotionChoice = chosenMove.promotion?.uppercaseChar() ?: 'Q',
+                    nowMs = System.currentTimeMillis(),
                 )
                 if (afterAi != parsed) {
                     val encoded = ChessEngine.encodeChess(afterAi)
@@ -325,6 +364,8 @@ class GroupGamesViewModel(
                         currentTurnIndex = nextTurnIdx,
                         stateJson = encoded,
                         winnerName = winner,
+                        expectedTurnIndex = liveGame.currentTurnIndex,
+                        expectedStatus = GameStatus.PLAYING,
                     ).onFailure { err ->
                         lastAiMoveSignature = null
                         optimisticGames.update { it - liveGame.id }
@@ -381,9 +422,53 @@ class GroupGamesViewModel(
                 currentTurnIndex = nextTurnIdx,
                 stateJson = encoded,
                 winnerName = winner,
+                expectedStatus = GameStatus.PLAYING,
             ).onFailure { err ->
                 optimisticGames.update { it - game.id }
                 _error.value = err.localizedMessage ?: "Impossible d'abandonner."
+            }
+        }
+    }
+
+    fun timeoutChess(game: GroupGame, timedOutColor: String) {
+        val liveGame = games.value.firstOrNull { it.id == game.id } ?: game
+        if (liveGame.parsedStatus == GameStatus.FINISHED) return
+        val parsed = ChessEngine.parseChess(liveGame.stateJson)
+        if (parsed.isFinished() || !parsed.hasClock) return
+        if (parsed.turn != timedOutColor) return
+        if (ChessEngine.remainingTimeMs(parsed, timedOutColor) > 0L) return
+
+        val (timeoutState, nextTurnIdx, winner) = ChessEngine.timeout(
+            state = parsed,
+            playerUids = liveGame.playerUids,
+            playerNames = liveGame.playerNames,
+            timedOutColor = timedOutColor,
+        )
+        if (timeoutState == parsed) return
+        aiChessJob?.cancel()
+        _aiChessThinking.value = false
+
+        val encoded = ChessEngine.encodeChess(timeoutState)
+        val snapshot = liveGame.copy(
+            status = GameStatus.FINISHED.name,
+            currentTurnIndex = nextTurnIdx,
+            stateJson = encoded,
+            winnerName = winner,
+        )
+        optimisticGames.update { it + (liveGame.id to snapshot) }
+        viewModelScope.launch {
+            repo.updateGroupGame(
+                conversationId = conversationId,
+                gameId = liveGame.id,
+                status = GameStatus.FINISHED,
+                playerUids = liveGame.playerUids,
+                playerNames = liveGame.playerNames,
+                currentTurnIndex = nextTurnIdx,
+                stateJson = encoded,
+                winnerName = winner,
+                expectedStatus = GameStatus.PLAYING,
+            ).onFailure {
+                optimisticGames.update { it - liveGame.id }
             }
         }
     }
@@ -399,7 +484,11 @@ class GroupGamesViewModel(
         } else {
             game.playerUids
         }
-        val freshJson = ChessEngine.initialChessJson(aiElo = parsed.aiElo, mode = parsed.mode)
+        val freshJson = ChessEngine.initialChessJson(
+            aiElo = parsed.aiElo,
+            mode = parsed.mode,
+            timeControlSeconds = parsed.timeControlSeconds,
+        )
         val snapshot = game.copy(
             status = GameStatus.PLAYING.name,
             playerUids = swappedPlayers,
@@ -419,6 +508,7 @@ class GroupGamesViewModel(
                 currentTurnIndex = 0,
                 stateJson = freshJson,
                 winnerName = null,
+                expectedStatus = game.parsedStatus,
             ).onSuccess {
                 triggerAiChessIfPending(snapshot)
             }.onFailure { err ->
@@ -429,6 +519,7 @@ class GroupGamesViewModel(
     }
 
     fun rollLudoDice(game: GroupGame) {
+        if (game.id in ludoActionsInFlight) return
         val liveGame = games.value.firstOrNull { it.id == game.id } ?: game
         if (liveGame.currentTurnUid() != currentUserId || liveGame.parsedStatus != GameStatus.PLAYING) return
         val parsed = GameEngine.parseLudo(liveGame.stateJson, liveGame.playerUids)
@@ -439,20 +530,43 @@ class GroupGamesViewModel(
             playerNames = liveGame.playerNames,
             currentTurnIndex = liveGame.currentTurnIndex,
         )
+        if (nextState == parsed) return
+        val encoded = GameEngine.encodeLudo(nextState)
+        val snapshot = liveGame.copy(
+            currentTurnIndex = nextTurn,
+            stateJson = encoded,
+        )
+        ludoActionsInFlight.add(liveGame.id)
+        optimisticBaseStates[liveGame.id] = liveGame.stateJson
+        optimisticGames.update { it + (liveGame.id to snapshot) }
         viewModelScope.launch {
-            repo.updateGroupGame(
-                conversationId = conversationId,
-                gameId = liveGame.id,
-                status = GameStatus.PLAYING,
-                playerUids = liveGame.playerUids,
-                playerNames = liveGame.playerNames,
-                currentTurnIndex = nextTurn,
-                stateJson = GameEngine.encodeLudo(nextState),
-            ).onFailure { _error.value = it.localizedMessage ?: "Erreur de lancer de dé." }
+            try {
+                repo.updateGroupGame(
+                    conversationId = conversationId,
+                    gameId = liveGame.id,
+                    status = GameStatus.PLAYING,
+                    playerUids = liveGame.playerUids,
+                    playerNames = liveGame.playerNames,
+                    currentTurnIndex = nextTurn,
+                    stateJson = encoded,
+                    expectedTurnIndex = liveGame.currentTurnIndex,
+                    expectedStatus = GameStatus.PLAYING,
+                ).onFailure { err ->
+                    optimisticGames.update { it - liveGame.id }
+                    optimisticBaseStates.remove(liveGame.id)
+                    _error.value = QuotaGuard.friendlyFirestoreMessage(
+                        err,
+                        err.localizedMessage ?: "Erreur de lancer de dé.",
+                    )
+                }
+            } finally {
+                ludoActionsInFlight.remove(liveGame.id)
+            }
         }
     }
 
     fun moveLudoToken(game: GroupGame, tokenIndex: Int) {
+        if (game.id in ludoActionsInFlight) return
         val liveGame = games.value.firstOrNull { it.id == game.id } ?: game
         if (liveGame.currentTurnUid() != currentUserId || liveGame.parsedStatus != GameStatus.PLAYING) return
         val parsed = GameEngine.parseLudo(liveGame.stateJson, liveGame.playerUids)
@@ -464,17 +578,87 @@ class GroupGamesViewModel(
             currentTurnIndex = liveGame.currentTurnIndex,
             tokenIndex = tokenIndex,
         )
+        if (nextState == parsed) return
+        val encoded = GameEngine.encodeLudo(nextState)
+        val nextStatus = if (winner != null) GameStatus.FINISHED else GameStatus.PLAYING
+        val snapshot = liveGame.copy(
+            status = nextStatus.name,
+            currentTurnIndex = nextTurn,
+            stateJson = encoded,
+            winnerName = winner,
+        )
+        ludoActionsInFlight.add(liveGame.id)
+        optimisticBaseStates[liveGame.id] = liveGame.stateJson
+        optimisticGames.update { it + (liveGame.id to snapshot) }
         viewModelScope.launch {
-            repo.updateGroupGame(
-                conversationId = conversationId,
-                gameId = liveGame.id,
-                status = if (winner != null) GameStatus.FINISHED else GameStatus.PLAYING,
-                playerUids = liveGame.playerUids,
-                playerNames = liveGame.playerNames,
-                currentTurnIndex = nextTurn,
-                stateJson = GameEngine.encodeLudo(nextState),
-                winnerName = winner,
-            ).onFailure { _error.value = it.localizedMessage ?: "Coup invalide." }
+            try {
+                repo.updateGroupGame(
+                    conversationId = conversationId,
+                    gameId = liveGame.id,
+                    status = nextStatus,
+                    playerUids = liveGame.playerUids,
+                    playerNames = liveGame.playerNames,
+                    currentTurnIndex = nextTurn,
+                    stateJson = encoded,
+                    winnerName = winner,
+                    expectedTurnIndex = liveGame.currentTurnIndex,
+                    expectedStatus = GameStatus.PLAYING,
+                ).onFailure { err ->
+                    optimisticGames.update { it - liveGame.id }
+                    optimisticBaseStates.remove(liveGame.id)
+                    _error.value = QuotaGuard.friendlyFirestoreMessage(
+                        err,
+                        err.localizedMessage ?: "Coup invalide.",
+                    )
+                }
+            } finally {
+                ludoActionsInFlight.remove(liveGame.id)
+            }
+        }
+    }
+
+    fun rematchLudo(game: GroupGame) {
+        if (game.id in ludoActionsInFlight) return
+        val liveGame = games.value.firstOrNull { it.id == game.id } ?: game
+        if (liveGame.playerUids.size < 2) {
+            _error.value = "Il faut au moins 2 joueurs pour relancer une manche."
+            return
+        }
+        val rotatedPlayers = liveGame.playerUids.drop(1) + liveGame.playerUids.first()
+        val freshJson = GameEngine.initialLudoJson(rotatedPlayers)
+        val snapshot = liveGame.copy(
+            status = GameStatus.PLAYING.name,
+            playerUids = rotatedPlayers,
+            currentTurnIndex = 0,
+            stateJson = freshJson,
+            winnerName = null,
+        )
+        ludoActionsInFlight.add(liveGame.id)
+        optimisticBaseStates[liveGame.id] = liveGame.stateJson
+        optimisticGames.update { it + (liveGame.id to snapshot) }
+        viewModelScope.launch {
+            try {
+                repo.updateGroupGame(
+                    conversationId = conversationId,
+                    gameId = liveGame.id,
+                    status = GameStatus.PLAYING,
+                    playerUids = rotatedPlayers,
+                    playerNames = liveGame.playerNames,
+                    currentTurnIndex = 0,
+                    stateJson = freshJson,
+                    winnerName = null,
+                    expectedStatus = liveGame.parsedStatus,
+                ).onFailure { err ->
+                    optimisticGames.update { it - liveGame.id }
+                    optimisticBaseStates.remove(liveGame.id)
+                    _error.value = QuotaGuard.friendlyFirestoreMessage(
+                        err,
+                        err.localizedMessage ?: "Impossible de relancer la partie.",
+                    )
+                }
+            } finally {
+                ludoActionsInFlight.remove(liveGame.id)
+            }
         }
     }
 
@@ -499,6 +683,8 @@ class GroupGamesViewModel(
                 currentTurnIndex = nextTurn,
                 stateJson = GameEngine.encodeTicTacToe(nextState),
                 winnerName = winnerOrDraw,
+                expectedTurnIndex = game.currentTurnIndex,
+                expectedStatus = GameStatus.PLAYING,
             ).onFailure { _error.value = it.localizedMessage ?: "Coup impossible." }
         }
     }
@@ -523,6 +709,7 @@ class GroupGamesViewModel(
                 playerNames = game.playerNames,
                 currentTurnIndex = 0,
                 stateJson = GameEngine.encodeTicTacToe(next),
+                expectedStatus = game.parsedStatus,
             )
         }
     }
@@ -678,6 +865,8 @@ class GroupGamesViewModel(
                 playerNames = liveGame.playerNames,
                 currentTurnIndex = liveGame.currentTurnIndex,
                 stateJson = GameEngine.encodeTruthOrDare(next),
+                expectedTurnIndex = liveGame.currentTurnIndex,
+                expectedStatus = GameStatus.PLAYING,
             ).onFailure { _error.value = it.localizedMessage ?: "Impossible de tourner la bouteille." }
         }
     }
@@ -707,6 +896,8 @@ class GroupGamesViewModel(
                 playerNames = liveGame.playerNames,
                 currentTurnIndex = liveGame.currentTurnIndex,
                 stateJson = GameEngine.encodeTruthOrDare(next),
+                expectedTurnIndex = liveGame.currentTurnIndex,
+                expectedStatus = GameStatus.PLAYING,
             ).onFailure { _error.value = it.localizedMessage ?: "Impossible d'envoyer l'ordre." }
         }
     }
@@ -760,6 +951,8 @@ class GroupGamesViewModel(
                 playerNames = liveGame.playerNames,
                 currentTurnIndex = nextTurn,
                 stateJson = GameEngine.encodeTruthOrDare(nextState),
+                expectedTurnIndex = liveGame.currentTurnIndex,
+                expectedStatus = GameStatus.PLAYING,
             )
         }
     }
@@ -789,9 +982,16 @@ class GroupGamesViewModel(
     private data class Quad<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
 }
 
+data class BlockedUserEntry(
+    val uid: String,
+    val displayName: String,
+    val handle: String,
+)
+
 class SettingsViewModel(
     private val prefs: SettingsPreferences,
     private val chatRepo: ChatRepository,
+    private val currentUserId: String = "",
 ) : ViewModel() {
 
     val settings: StateFlow<YamiUserSettings> =
@@ -804,10 +1004,46 @@ class SettingsViewModel(
     private val _cacheBytes = MutableStateFlow(0L)
     val cacheBytes: StateFlow<Long> = _cacheBytes.asStateFlow()
 
+    val blockedProfiles: StateFlow<List<BlockedUserEntry>> =
+        if (currentUserId.isBlank()) {
+            MutableStateFlow(emptyList())
+        } else {
+            combine(
+                chatRepo.observeBlockedUids(currentUserId)
+                    .catch { emit(emptyList()) },
+                chatRepo.observeDiscoverableUsers(currentUserId)
+                    .catch { emit(emptyList()) },
+            ) { blockedUids, directory ->
+                val byUid = directory.associateBy { it.uid }
+                blockedUids.map { uid ->
+                    val entry = byUid[uid]
+                    BlockedUserEntry(
+                        uid = uid,
+                        displayName = entry?.displayName?.takeIf { it.isNotBlank() }
+                            ?: "Utilisateur bloqué",
+                        handle = entry?.handle?.takeIf { it.isNotBlank() }
+                            ?: "#${uid.takeLast(5)}",
+                    )
+                }
+            }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyList())
+        }
+
     init {
         viewModelScope.launch {
             prefs.ensureDeviceInstallId()
             _cacheBytes.value = prefs.estimateLocalCacheBytes()
+        }
+    }
+
+    fun unblockUser(targetUid: String) {
+        viewModelScope.launch {
+            chatRepo.unblockUser(targetUid)
+                .onSuccess {
+                    _feedbackMessage.value = "Personne retirée de la liste noire."
+                }
+                .onFailure { err ->
+                    _feedbackMessage.value = err.localizedMessage ?: "Impossible de débloquer."
+                }
         }
     }
 
@@ -827,6 +1063,10 @@ class SettingsViewModel(
 
     fun setAccentTheme(theme: YamiAccentTheme) {
         viewModelScope.launch { prefs.setAccentTheme(theme) }
+    }
+
+    fun setChatBackgroundStyle(style: ChatBackgroundStyle) {
+        viewModelScope.launch { prefs.setChatBackgroundStyle(style) }
     }
 
     fun setCallRingtoneEnabled(enabled: Boolean) {

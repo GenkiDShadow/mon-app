@@ -2,6 +2,7 @@ package com.example.data
 
 import android.util.Log
 import com.example.core.ImageUtils
+import com.example.core.QuotaGuard
 import com.example.model.AiPersona
 import com.example.model.AiPersonas
 import com.example.model.AppSuggestion
@@ -25,8 +26,8 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withTimeout
 
 private const val TAG = "AiChatService"
-private const val PRIMARY_TIMEOUT_MS = 25_000L
-private const val FALLBACK_TIMEOUT_MS = 35_000L
+private const val PRIMARY_TIMEOUT_MS = 15_000L
+private const val FALLBACK_TIMEOUT_MS = 20_000L
 
 private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|503|504)\\b")
 private val NON_TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:400|401|403)\\b")
@@ -73,7 +74,7 @@ class AiChatService {
         }
 
     private fun isTransientAiFailure(e: Exception): Boolean {
-        if (e is RequestTimeoutException || e is QuotaExceededException) {
+        if (e is RequestTimeoutException || e is QuotaExceededException || QuotaGuard.isQuotaError(e)) {
             return true
         }
         if (e is ServerException) {
@@ -91,6 +92,9 @@ class AiChatService {
         persona: AiPersona,
         block: suspend (GenerativeModel) -> T,
     ): T {
+        if (QuotaGuard.isAiPaused) {
+            throw IllegalStateException(QuotaGuard.DEFAULT_AI_MESSAGE)
+        }
         val primary = getPrimaryModel(persona)
         val fallback = getFallbackModel(persona)
         try {
@@ -101,12 +105,24 @@ class AiChatService {
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            if (!isTransientAiFailure(e)) {
+            if (QuotaGuard.isQuotaError(e)) {
+                Log.w(TAG, "Primary model hit quota; trying lightweight fallback once", e)
+            } else if (!isTransientAiFailure(e)) {
                 throw e
+            } else {
+                Log.w(TAG, "Primary model hit transient error; falling back", e)
             }
-            Log.w(TAG, "Primary model hit transient error; falling back", e)
         }
-        return withTimeout(FALLBACK_TIMEOUT_MS) { block(fallback) }
+        return try {
+            withTimeout(FALLBACK_TIMEOUT_MS) { block(fallback) }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (QuotaGuard.isQuotaError(e)) {
+                QuotaGuard.tripAi()
+            }
+            throw e
+        }
     }
 
     suspend fun streamReply(

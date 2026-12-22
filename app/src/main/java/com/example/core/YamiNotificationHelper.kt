@@ -9,9 +9,13 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.media.AudioAttributes
 import android.media.RingtoneManager
+import android.net.Uri
 import android.os.Build
+import android.os.Bundle
 import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
@@ -22,6 +26,8 @@ import com.example.MainActivity
 import com.example.R
 import com.example.model.CallSession
 import com.example.model.CallType
+import com.example.model.MAX_UNREAD_BADGE_COUNT
+import com.example.model.formatUnreadBadge
 
 object YamiNotificationHelper {
     const val CHANNEL_ID = "yami_messages_v2"
@@ -47,6 +53,17 @@ object YamiNotificationHelper {
 
     private const val WATCHDOG_REQUEST_CODE = 9411
     private const val DEFAULT_WATCHDOG_MS = 12L * 60L * 1000L
+    private const val YAMI_DARK_COLOR = 0xFF0A0E14.toInt()
+
+    @Volatile
+    private var cachedDarkLogo: Bitmap? = null
+
+    private fun getDarkLogoBitmap(context: Context): Bitmap? {
+        cachedDarkLogo?.let { if (!it.isRecycled) return it }
+        return runCatching {
+            BitmapFactory.decodeResource(context.applicationContext.resources, R.drawable.ic_yami_dark_logo)
+        }.getOrNull()?.also { cachedDarkLogo = it }
+    }
 
     private fun hasPostPermission(context: Context): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return true
@@ -137,7 +154,9 @@ object YamiNotificationHelper {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
         return NotificationCompat.Builder(context, CHANNEL_BG_SYNC)
-            .setSmallIcon(R.mipmap.ic_launcher)
+            .setSmallIcon(R.drawable.ic_stat_yami_logo)
+            .setLargeIcon(getDarkLogoBitmap(context))
+            .setColor(YAMI_DARK_COLOR)
             .setContentTitle("Yami actif en arrière-plan")
             .setContentText("Réception instantanée des messages et appels")
             .setOngoing(true)
@@ -196,12 +215,16 @@ object YamiNotificationHelper {
             .setAllowGeneratedReplies(true)
             .build()
 
+        val safeUnread = unreadCount.coerceAtLeast(1)
+        val unreadLabel = formatUnreadBadge(safeUnread)
         val msgSound = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
-        val notification = NotificationCompat.Builder(context, CHANNEL_ID)
-            .setSmallIcon(R.mipmap.ic_launcher)
+        val builder = NotificationCompat.Builder(context, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_stat_yami_logo)
+            .setLargeIcon(getDarkLogoBitmap(context))
+            .setColor(YAMI_DARK_COLOR)
             .setContentTitle(senderName.ifBlank { "Nouveau message" })
             .setContentText(messagePreview.ifBlank { "Message reçu" })
-            .setNumber(unreadCount.coerceAtLeast(1))
+            .setNumber(safeUnread.coerceAtMost(MAX_UNREAD_BADGE_COUNT))
             .setBadgeIconType(NotificationCompat.BADGE_ICON_SMALL)
             .setGroup(GROUP_KEY_MESSAGES)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
@@ -211,7 +234,10 @@ object YamiNotificationHelper {
             .setAutoCancel(true)
             .setContentIntent(pendingIntent)
             .addAction(replyAction)
-            .build()
+        if (safeUnread > MAX_UNREAD_BADGE_COUNT) {
+            builder.setSubText("$unreadLabel non lus")
+        }
+        val notification = builder.build()
 
         runCatching {
             NotificationManagerCompat.from(context).notify(conversationId.hashCode(), notification)
@@ -219,11 +245,14 @@ object YamiNotificationHelper {
     }
 
     /**
-     * Synchronizes the exact total unread count on both the Android notification summary badge
-     * (Android 8+) and OEM launcher badge broadcasts (Samsung, Sony, HTC, etc.).
+     * Synchronizes the unread count (capped visually at "500+") on both the Android notification
+     * summary badge (Android 8+) and OEM launcher badges (Samsung, Xiaomi/MIUI, Huawei/Honor,
+     * Sony, HTC).
      */
     fun updateLauncherBadgeCount(context: Context, totalUnread: Int) {
         val safeCount = totalUnread.coerceAtLeast(0)
+        val badgeInt = safeCount.coerceAtMost(MAX_UNREAD_BADGE_COUNT)
+        val badgeLabel = formatUnreadBadge(safeCount)
         ensureChannel(context)
 
         val manager = NotificationManagerCompat.from(context)
@@ -239,23 +268,36 @@ object YamiNotificationHelper {
                 openIntent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
-            val summaryNotif = NotificationCompat.Builder(context, CHANNEL_ID)
-                .setSmallIcon(R.mipmap.ic_launcher)
+            val summaryBuilder = NotificationCompat.Builder(context, CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_stat_yami_logo)
+                .setLargeIcon(getDarkLogoBitmap(context))
+                .setColor(YAMI_DARK_COLOR)
                 .setContentTitle("Yami")
                 .setContentText(
                     if (safeCount == 1) "1 message non lu"
-                    else "$safeCount messages non lus"
+                    else "$badgeLabel messages non lus"
                 )
-                .setNumber(safeCount)
+                .setNumber(badgeInt)
                 .setBadgeIconType(NotificationCompat.BADGE_ICON_SMALL)
                 .setGroup(GROUP_KEY_MESSAGES)
                 .setGroupSummary(true)
                 .setSilent(true)
                 .setOnlyAlertOnce(true)
+                .setOngoing(false)
                 .setAutoCancel(false)
                 .setPriority(NotificationCompat.PRIORITY_DEFAULT)
                 .setContentIntent(pi)
-                .build()
+            if (safeCount > MAX_UNREAD_BADGE_COUNT) {
+                summaryBuilder.setSubText(badgeLabel)
+            }
+            val summaryNotif = summaryBuilder.build()
+            // Xiaomi / MIUI launcher badge via Notification.extraNotification reflection
+            runCatching {
+                val extraNotif = summaryNotif.javaClass.getDeclaredField("extraNotification").get(summaryNotif)
+                extraNotif?.javaClass
+                    ?.getDeclaredMethod("setMessageCount", Int::class.javaPrimitiveType)
+                    ?.invoke(extraNotif, badgeInt)
+            }
             runCatching {
                 manager.notify(BADGE_SUMMARY_NOTIFICATION_ID, summaryNotif)
             }
@@ -269,7 +311,7 @@ object YamiNotificationHelper {
 
         runCatching {
             val samsungIntent = Intent("android.intent.action.BADGE_COUNT_UPDATE").apply {
-                putExtra("badge_count", safeCount)
+                putExtra("badge_count", badgeInt)
                 putExtra("badge_count_package_name", context.packageName)
                 putExtra("badge_count_class_name", activityClassName)
             }
@@ -279,7 +321,7 @@ object YamiNotificationHelper {
             val sonyIntent = Intent("com.sonyericsson.home.action.UPDATE_BADGE").apply {
                 putExtra("com.sonyericsson.home.intent.extra.badge.ACTIVITY_NAME", activityClassName)
                 putExtra("com.sonyericsson.home.intent.extra.badge.SHOW_MESSAGE", safeCount > 0)
-                putExtra("com.sonyericsson.home.intent.extra.badge.MESSAGE", safeCount.toString())
+                putExtra("com.sonyericsson.home.intent.extra.badge.MESSAGE", badgeLabel)
                 putExtra("com.sonyericsson.home.intent.extra.badge.PACKAGE_NAME", context.packageName)
             }
             context.sendBroadcast(sonyIntent)
@@ -287,9 +329,22 @@ object YamiNotificationHelper {
         runCatching {
             val htcIntent = Intent("com.htc.launcher.action.UPDATE_SHORTCUT").apply {
                 putExtra("packagename", context.packageName)
-                putExtra("count", safeCount)
+                putExtra("count", badgeInt)
             }
             context.sendBroadcast(htcIntent)
+        }
+        runCatching {
+            val extras = Bundle().apply {
+                putString("package", context.packageName)
+                putString("class", activityClassName)
+                putInt("badgenumber", badgeInt)
+            }
+            context.contentResolver.call(
+                Uri.parse("content://com.huawei.android.launcher.settings/badge/"),
+                "change_badge",
+                null,
+                extras,
+            )
         }
     }
 
@@ -380,7 +435,9 @@ object YamiNotificationHelper {
 
         val ringSound = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
         val notif = NotificationCompat.Builder(context, CHANNEL_CALLS)
-            .setSmallIcon(R.mipmap.ic_launcher)
+            .setSmallIcon(R.drawable.ic_stat_yami_logo)
+            .setLargeIcon(getDarkLogoBitmap(context))
+            .setColor(YAMI_DARK_COLOR)
             .setContentTitle(callerName)
             .setContentText(if (isVideo) "Appel vidéo entrant Yami" else "Appel vocal entrant Yami")
             .setPriority(NotificationCompat.PRIORITY_MAX)
@@ -425,7 +482,9 @@ object YamiNotificationHelper {
         )
 
         val notif = NotificationCompat.Builder(context, CHANNEL_FRIENDS)
-            .setSmallIcon(R.mipmap.ic_launcher)
+            .setSmallIcon(R.drawable.ic_stat_yami_logo)
+            .setLargeIcon(getDarkLogoBitmap(context))
+            .setColor(YAMI_DARK_COLOR)
             .setContentTitle("Nouvelle invitation d'ami")
             .setContentText("$fromName ($fromHandle) souhaite vous ajouter")
             .setPriority(NotificationCompat.PRIORITY_HIGH)

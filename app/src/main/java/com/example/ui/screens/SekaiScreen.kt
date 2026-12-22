@@ -82,6 +82,7 @@ import com.example.model.UiState
 import com.example.model.UserDirectoryEntry
 import com.example.ui.components.Base64ImagePreview
 import com.example.ui.components.EmojiAndStickerSheet
+import com.example.ui.components.FeedCardSkeleton
 import com.example.ui.components.FullscreenImageDialog
 import com.example.ui.components.FullscreenVideoDialog
 import com.example.ui.components.MediaDetailBadge
@@ -162,9 +163,11 @@ fun SekaiScreen(
     ) {
         when (val state = postsState) {
             is UiState.Loading -> {
-                Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
-                    CircularProgressIndicator(color = primary)
-                }
+                FeedCardSkeleton(
+                    modifier = Modifier
+                        .statusBarsPadding()
+                        .padding(top = 60.dp)
+                )
             }
 
             is UiState.Error -> {

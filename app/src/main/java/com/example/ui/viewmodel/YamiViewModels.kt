@@ -13,6 +13,7 @@ import com.example.core.VoiceAudioEngine
 import com.example.data.AiChatService
 import com.example.data.ChatRepository
 import com.example.data.OutgoingAttachment
+import com.example.data.PaginatedMessages
 import com.example.data.SocialAndCallRepository
 import com.example.model.AiPersona
 import com.example.model.AiPersonas
@@ -24,10 +25,14 @@ import com.example.model.ConversationType
 import com.example.model.FriendRequest
 import com.example.model.FriendRequestStatus
 import com.example.model.StickerItem
+import com.example.model.SyncStatus
 import com.example.model.UiState
 import com.example.model.UserDirectoryEntry
+import com.google.firebase.ai.type.QuotaExceededException
+import com.google.firebase.ai.type.RequestTimeoutException
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.delay
@@ -37,6 +42,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.stateIn
@@ -48,7 +54,6 @@ enum class InboxFilter(val label: String) {
     ALL("Toutes"),
     DIRECT("Privés"),
     GROUPS("Groupes"),
-    AI("IA"),
 }
 
 class InboxViewModel(
@@ -113,13 +118,35 @@ class InboxViewModel(
                 initialValue = emptyList(),
             )
 
-    val friendRequests: StateFlow<List<FriendRequest>> =
-        repository.observeFriendRequests(currentUserId)
+    val blockedUids: StateFlow<List<String>> =
+        repository.observeBlockedUids(currentUserId)
             .catch { error ->
                 if (isPureCancellation(error)) throw error
-                Log.w(TAG, "Friend requests stream error", error)
+                Log.w(TAG, "Blocked list stream error", error)
                 emit(emptyList())
             }
+            .stateIn(
+                scope = viewModelScope,
+                started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+                initialValue = emptyList(),
+            )
+
+    val friendRequests: StateFlow<List<FriendRequest>> =
+        combine(
+            repository.observeFriendRequests(currentUserId)
+                .catch { error ->
+                    if (isPureCancellation(error)) throw error
+                    Log.w(TAG, "Friend requests stream error", error)
+                    emit(emptyList())
+                },
+            blockedUids,
+        ) { requests, blocked ->
+            val blockedSet = blocked.toSet()
+            requests.filter { req ->
+                val otherUid = if (req.fromUid == currentUserId) req.toUid else req.fromUid
+                otherUid !in blockedSet
+            }
+        }
             .stateIn(
                 scope = viewModelScope,
                 started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
@@ -127,12 +154,23 @@ class InboxViewModel(
             )
 
     val callHistory: StateFlow<List<CallSession>> =
-        socialRepo.observeMyCalls(currentUserId)
-            .catch { error ->
-                if (isPureCancellation(error)) throw error
-                Log.w(TAG, "Call history stream error", error)
-                emit(emptyList())
+        combine(
+            socialRepo.observeMyCalls(currentUserId)
+                .catch { error ->
+                    if (isPureCancellation(error)) throw error
+                    Log.w(TAG, "Call history stream error", error)
+                    emit(emptyList())
+                },
+            blockedUids,
+        ) { calls, blocked ->
+            val blockedSet = blocked.toSet()
+            calls.filter { call ->
+                call.isGroupCall || (
+                    call.callerUid !in blockedSet &&
+                        call.calleeUid !in blockedSet
+                    )
             }
+        }
             .stateIn(
                 scope = viewModelScope,
                 started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
@@ -140,8 +178,21 @@ class InboxViewModel(
             )
 
     val conversationsState: StateFlow<UiState<List<Conversation>>> =
-        repository.observeConversations(currentUserId)
-            .map<List<Conversation>, UiState<List<Conversation>>> { UiState.Success(it) }
+        combine(
+            repository.observeConversations(currentUserId),
+            blockedUids,
+        ) { convs, blocked ->
+            val blockedSet = blocked.toSet()
+            val visible = convs.filter { conv ->
+                if (conv.parsedType == ConversationType.DIRECT) {
+                    val peerUid = conv.peerUidFor(currentUserId)
+                    peerUid.isBlank() || peerUid == currentUserId || peerUid !in blockedSet
+                } else {
+                    true
+                }
+            }
+            UiState.Success(visible) as UiState<List<Conversation>>
+        }
             .catch { error ->
                 val firestoreError = unwrapFirestoreException(error)
                 if (firestoreError == null && error is CancellationException) throw error
@@ -482,6 +533,29 @@ class InboxViewModel(
         }
     }
 
+    fun blockUser(targetUid: String, onBlocked: () -> Unit = {}) {
+        viewModelScope.launch {
+            repository.blockUser(targetUid)
+                .onSuccess {
+                    _statusBanner.value = "Personne ajoutée à la liste noire."
+                    onBlocked()
+                }
+                .onFailure { err ->
+                    _actionError.value = err.localizedMessage ?: "Impossible de bloquer cette personne."
+                }
+        }
+    }
+
+    fun unblockUser(targetUid: String) {
+        viewModelScope.launch {
+            repository.unblockUser(targetUid)
+                .onSuccess { _statusBanner.value = "Personne débloquée." }
+                .onFailure { err ->
+                    _actionError.value = err.localizedMessage ?: "Impossible de débloquer cette personne."
+                }
+        }
+    }
+
     private companion object {
         const val TAG = "InboxVM"
         const val STOP_TIMEOUT_MILLIS = 5000L
@@ -523,6 +597,11 @@ class ChatThreadViewModel(
 
     private var recordingTimerJob: Job? = null
     private var playbackProgressJob: Job? = null
+    private var aiGenerationJob: Job? = null
+
+    private val _messageLimit = MutableStateFlow(50)
+    private val _hasMoreMessages = MutableStateFlow(false)
+    val hasMoreMessages: StateFlow<Boolean> = _hasMoreMessages.asStateFlow()
 
     val isRecordingPaused: StateFlow<Boolean> = voiceEngine.isRecordingPaused
     val playingVoiceMessageId: StateFlow<String?> = voiceEngine.playingMessageId
@@ -547,9 +626,37 @@ class ChatThreadViewModel(
                 initialValue = UiState.Loading,
             )
 
+    val blockedUids: StateFlow<List<String>> =
+        repository.observeBlockedUids(currentUserId)
+            .catch { error ->
+                if (isPureCancellation(error)) throw error
+                emit(emptyList())
+            }
+            .stateIn(
+                scope = viewModelScope,
+                started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+                initialValue = emptyList(),
+            )
+
+    @OptIn(ExperimentalCoroutinesApi::class)
     val messagesState: StateFlow<UiState<List<ChatMessage>>> =
-        repository.observeMessages(conversationId, currentUserId)
-            .map<List<ChatMessage>, UiState<List<ChatMessage>>> { UiState.Success(it) }
+        combine(
+            _messageLimit.flatMapLatest { limit ->
+                repository.observeMessagesPage(conversationId, currentUserId, limit)
+                    .onEach { page -> _hasMoreMessages.value = page.hasMore }
+            },
+            blockedUids,
+        ) { page, blocked ->
+            val blockedSet = blocked.toSet()
+            val visible = if (blockedSet.isEmpty()) {
+                page.messages
+            } else {
+                page.messages.filter { msg ->
+                    msg.senderId == currentUserId || msg.senderId !in blockedSet
+                }
+            }
+            UiState.Success(visible) as UiState<List<ChatMessage>>
+        }
             .catch { error ->
                 val firestoreError = unwrapFirestoreException(error)
                 if (firestoreError == null && error is CancellationException) throw error
@@ -562,6 +669,41 @@ class ChatThreadViewModel(
                 started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
                 initialValue = UiState.Loading,
             )
+
+    private val _isRefreshingMessages = MutableStateFlow(false)
+    val isRefreshingMessages: StateFlow<Boolean> = _isRefreshingMessages.asStateFlow()
+
+    init {
+        refreshMessages(silent = true)
+    }
+
+    fun loadMoreMessages() {
+        _messageLimit.value += 50
+    }
+
+    fun refreshMessages(silent: Boolean = false) {
+        if (_isRefreshingMessages.value) return
+        viewModelScope.launch {
+            if (!silent) _isRefreshingMessages.value = true
+            try {
+                val count = repository.prefetchLatestMessages(
+                    conversationId = conversationId,
+                    userId = currentUserId,
+                    limit = _messageLimit.value.coerceAtLeast(50),
+                    force = true,
+                )
+                if (!silent) {
+                    _statusFeedback.value = if (count > 0) {
+                        "Messages actualisés ($count)"
+                    } else {
+                        "Fil à jour"
+                    }
+                }
+            } finally {
+                _isRefreshingMessages.value = false
+            }
+        }
+    }
 
     val directoryUsers: StateFlow<List<UserDirectoryEntry>> =
         repository.observeDiscoverableUsers(currentUserId)
@@ -821,13 +963,94 @@ class ChatThreadViewModel(
 
             if (conv?.parsedType == ConversationType.AI) {
                 val persona = AiPersonas.findById(conv.aiPersonaId) ?: AiPersonas.all.first()
-                generateAndPersistAiReply(
+                launchAiReplyJob(
                     persona = persona,
                     history = historySnapshot,
                     userText = text,
                     imageBase64 = attachment.imageBase64 ?: attachment.videoThumbnailBase64,
                 )
             }
+        }
+    }
+
+    fun retryFailedMessage(localId: String) {
+        viewModelScope.launch {
+            repository.retryFailedMessage(conversationId, localId).onFailure { err ->
+                _sendError.value = err.localizedMessage ?: "Échec du renvoi du message."
+            }
+        }
+    }
+
+    fun cancelFailedMessage(localId: String) {
+        viewModelScope.launch {
+            repository.cancelFailedMessage(conversationId, localId)
+        }
+    }
+
+    fun deleteMessageSilently(message: ChatMessage) {
+        if (message.senderId != currentUserId) return
+        viewModelScope.launch {
+            val targetId = message.localId.ifBlank { message.id }
+            if (message.syncStatus == SyncStatus.FAILED) {
+                repository.cancelFailedMessage(conversationId, targetId)
+                _statusFeedback.value = "Message retiré."
+                return@launch
+            }
+            repository.deleteMessageSilently(conversationId, message.id)
+                .onSuccess {
+                    _statusFeedback.value = "Message retiré discrètement."
+                }
+                .onFailure { err ->
+                    _sendError.value = err.localizedMessage ?: "Impossible de retirer le message."
+                }
+        }
+    }
+
+    fun blockPeer(peerUid: String, onBlocked: () -> Unit = {}) {
+        viewModelScope.launch {
+            repository.blockUser(peerUid)
+                .onSuccess {
+                    _statusFeedback.value = "Personne ajoutée à la liste noire."
+                    onBlocked()
+                }
+                .onFailure { err ->
+                    _sendError.value = err.localizedMessage ?: "Impossible de bloquer cette personne."
+                }
+        }
+    }
+
+    fun unblockPeer(peerUid: String) {
+        viewModelScope.launch {
+            repository.unblockUser(peerUid)
+                .onSuccess { _statusFeedback.value = "Personne débloquée." }
+                .onFailure { err ->
+                    _sendError.value = err.localizedMessage ?: "Impossible de débloquer cette personne."
+                }
+        }
+    }
+
+    fun cancelAiGeneration() {
+        aiGenerationJob?.cancel()
+        aiGenerationJob = null
+        _streamingAiText.value = null
+        _isAiTyping.value = false
+        _statusFeedback.value = "Génération IA arrêtée."
+    }
+
+    private fun launchAiReplyJob(
+        persona: AiPersona,
+        history: List<ChatMessage>,
+        userText: String,
+        imageBase64: String?,
+    ) {
+        aiGenerationJob?.cancel()
+        aiGenerationJob = viewModelScope.launch {
+            generateAndPersistAiReply(
+                persona = persona,
+                history = history,
+                userText = userText,
+                imageBase64 = imageBase64,
+            )
         }
     }
 
@@ -866,13 +1089,32 @@ class ChatThreadViewModel(
             _streamingAiText.value = null
             _isAiTyping.value = false
             _sendError.value = "Délai dépassé pour ${persona.name}."
+        } catch (e: RequestTimeoutException) {
+            Log.e(TAG, "AI request timed out", e)
+            _streamingAiText.value = null
+            _isAiTyping.value = false
+            _sendError.value = "Connexion lente : délai dépassé pour ${persona.name}."
+        } catch (e: QuotaExceededException) {
+            Log.e(TAG, "AI quota exceeded", e)
+            com.example.core.QuotaGuard.tripAi()
+            _streamingAiText.value = null
+            _isAiTyping.value = false
+            _sendError.value = com.example.core.QuotaGuard.DEFAULT_AI_MESSAGE
         } catch (e: CancellationException) {
+            _streamingAiText.value = null
+            _isAiTyping.value = false
             throw e
         } catch (e: Exception) {
             Log.e(TAG, "AI reply failed", e)
+            if (com.example.core.QuotaGuard.isQuotaError(e)) {
+                com.example.core.QuotaGuard.tripAi()
+            }
             _streamingAiText.value = null
             _isAiTyping.value = false
-            _sendError.value = e.localizedMessage ?: "Erreur lors de la réponse de ${persona.name}."
+            _sendError.value = com.example.core.QuotaGuard.friendlyAiMessage(
+                e,
+                e.localizedMessage ?: "Erreur lors de la réponse de ${persona.name}.",
+            )
         }
     }
 
@@ -962,6 +1204,7 @@ class ChatThreadViewModel(
 
     override fun onCleared() {
         super.onCleared()
+        aiGenerationJob?.cancel()
         recordingTimerJob?.cancel()
         playbackProgressJob?.cancel()
         voiceEngine.release()

@@ -44,14 +44,18 @@ import androidx.compose.material.icons.rounded.BookmarkAdd
 import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Done
 import androidx.compose.material.icons.rounded.DoneAll
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.GroupAdd
 import androidx.compose.material.icons.rounded.PersonRemove
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -92,6 +96,7 @@ import com.example.model.AttachmentType
 import com.example.model.ChatMessage
 import com.example.model.Conversation
 import com.example.model.SenderType
+import com.example.model.SyncStatus
 import com.example.model.UserDirectoryEntry
 import com.example.ui.theme.LocalYamiThemeExtras
 import com.example.ui.theme.YamiAiBubble
@@ -132,6 +137,9 @@ fun MessageBubbleRow(
     onSaveSticker: () -> Unit,
     isActionMenuOpen: Boolean,
     onCloseActionMenu: () -> Unit,
+    onRetryFailedMessage: (String) -> Unit = {},
+    onCancelFailedMessage: (String) -> Unit = {},
+    onDeleteSilently: () -> Unit = {},
 ) {
     var dragOffsetX by remember { mutableFloatStateOf(0f) }
     val draggableState = rememberDraggableState { delta ->
@@ -215,6 +223,25 @@ fun MessageBubbleRow(
                             )
                         }
                     }
+                    if (isOutgoing) {
+                        IconButton(
+                            onClick = {
+                                onCloseActionMenu()
+                                onDeleteSilently()
+                            },
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .size(38.dp)
+                                .testTag("delete_message_silent_button"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.DeleteOutline,
+                                contentDescription = "Supprimer silencieusement",
+                                tint = YamiErrorRed,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -270,12 +297,26 @@ fun MessageBubbleRow(
                             style = MaterialTheme.typography.labelSmall.copy(color = YamiTextSecondary),
                         )
                         if (isOutgoing) {
-                            if (message.isPendingSync) {
-                                PendingSyncBadge(onDarkBubble = false)
-                            } else {
-                                ReadReceiptIcon(isRead = isReadByPeer, onDarkBubble = false)
+                            when {
+                                message.syncStatus == SyncStatus.FAILED -> {
+                                    FailedSyncIndicator(onDarkBubble = false)
+                                }
+                                message.syncStatus == SyncStatus.SENDING || message.isPendingSync -> {
+                                    PendingSyncBadge(onDarkBubble = false)
+                                }
+                                else -> {
+                                    ReadReceiptIcon(isRead = isReadByPeer, onDarkBubble = false)
+                                }
                             }
                         }
+                    }
+                    if (isOutgoing && message.syncStatus == SyncStatus.FAILED) {
+                        val failedId = message.localId.ifBlank { message.id }
+                        FailedOutboxActionsBar(
+                            reason = message.failureReason,
+                            onRetry = { onRetryFailedMessage(failedId) },
+                            onCancel = { onCancelFailedMessage(failedId) },
+                        )
                     }
                 }
             } else {
@@ -450,13 +491,27 @@ fun MessageBubbleRow(
                             ),
                         )
                         if (isOutgoing) {
-                            if (message.isPendingSync) {
-                                PendingSyncBadge(onDarkBubble = true)
-                            } else {
-                                ReadReceiptIcon(isRead = isReadByPeer, onDarkBubble = true)
+                            when {
+                                message.syncStatus == SyncStatus.FAILED -> {
+                                    FailedSyncIndicator(onDarkBubble = true)
+                                }
+                                message.syncStatus == SyncStatus.SENDING || message.isPendingSync -> {
+                                    PendingSyncBadge(onDarkBubble = true)
+                                }
+                                else -> {
+                                    ReadReceiptIcon(isRead = isReadByPeer, onDarkBubble = true)
+                                }
                             }
                         }
                     }
+                }
+                if (isOutgoing && message.syncStatus == SyncStatus.FAILED) {
+                    val failedId = message.localId.ifBlank { message.id }
+                    FailedOutboxActionsBar(
+                        reason = message.failureReason,
+                        onRetry = { onRetryFailedMessage(failedId) },
+                        onCancel = { onCancelFailedMessage(failedId) },
+                    )
                 }
             }
         }
@@ -551,9 +606,92 @@ private fun PendingSyncBadge(onDarkBubble: Boolean) {
 }
 
 @Composable
+private fun FailedSyncIndicator(onDarkBubble: Boolean) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(3.dp),
+        modifier = Modifier
+            .clip(RoundedCornerShape(8.dp))
+            .background(if (onDarkBubble) YamiErrorRed.copy(alpha = 0.28f) else YamiErrorRed.copy(alpha = 0.16f))
+            .padding(horizontal = 5.dp, vertical = 2.dp),
+    ) {
+        Icon(
+            imageVector = Icons.Rounded.ErrorOutline,
+            contentDescription = "Échec d'envoi",
+            tint = Color(0xFFFCA5A5),
+            modifier = Modifier.size(12.dp),
+        )
+        Text(
+            text = "Échec",
+            style = MaterialTheme.typography.labelSmall.copy(
+                color = Color(0xFFFEE2E2),
+                fontWeight = FontWeight.SemiBold,
+            ),
+        )
+    }
+}
+
+@Composable
+private fun FailedOutboxActionsBar(
+    reason: String?,
+    onRetry: () -> Unit,
+    onCancel: () -> Unit,
+) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        modifier = Modifier.padding(top = 4.dp),
+    ) {
+        if (!reason.isNullOrBlank()) {
+            Text(
+                text = reason,
+                style = MaterialTheme.typography.labelSmall.copy(color = Color(0xFFFCA5A5)),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.widthIn(max = 150.dp),
+            )
+        }
+        Surface(
+            color = YamiErrorRed.copy(alpha = 0.22f),
+            shape = RoundedCornerShape(10.dp),
+            modifier = Modifier
+                .minimumInteractiveComponentSize()
+                .clip(RoundedCornerShape(10.dp))
+                .clickable(onClick = onRetry)
+                .testTag("retry_failed_message_button"),
+        ) {
+            Text(
+                text = "Réessayer",
+                style = MaterialTheme.typography.labelSmall.copy(
+                    color = Color.White,
+                    fontWeight = FontWeight.Bold,
+                ),
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+            )
+        }
+        Surface(
+            color = MaterialTheme.colorScheme.surfaceVariant,
+            shape = RoundedCornerShape(10.dp),
+            modifier = Modifier
+                .minimumInteractiveComponentSize()
+                .clip(RoundedCornerShape(10.dp))
+                .clickable(onClick = onCancel)
+                .testTag("cancel_failed_message_button"),
+        ) {
+            Text(
+                text = "Supprimer",
+                style = MaterialTheme.typography.labelSmall.copy(color = YamiTextSecondary),
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+            )
+        }
+    }
+}
+
+@Composable
 fun StreamingAiBubble(
     senderName: String,
     partialText: String,
+    onStopAi: (() -> Unit)? = null,
 ) {
     val shape = RoundedCornerShape(4.dp, 18.dp, 18.dp, 18.dp)
     Column(
@@ -568,21 +706,58 @@ fun StreamingAiBubble(
                 .border(1.dp, YamiAiBubbleBorder.copy(alpha = 0.7f), shape)
                 .padding(horizontal = 12.dp, vertical = 10.dp),
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    text = senderName,
-                    style = MaterialTheme.typography.labelMedium.copy(
-                        color = YamiVioletAi,
-                        fontWeight = FontWeight.SemiBold,
-                    ),
-                )
-                Spacer(modifier = Modifier.width(6.dp))
-                Icon(
-                    imageVector = Icons.Rounded.AutoAwesome,
-                    contentDescription = null,
-                    tint = YamiVioletAi,
-                    modifier = Modifier.size(12.dp),
-                )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = senderName,
+                        style = MaterialTheme.typography.labelMedium.copy(
+                            color = YamiVioletAi,
+                            fontWeight = FontWeight.SemiBold,
+                        ),
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Icon(
+                        imageVector = Icons.Rounded.AutoAwesome,
+                        contentDescription = null,
+                        tint = YamiVioletAi,
+                        modifier = Modifier.size(12.dp),
+                    )
+                }
+                if (onStopAi != null) {
+                    Surface(
+                        color = YamiErrorRed.copy(alpha = 0.2f),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable(onClick = onStopAi)
+                            .testTag("stop_ai_generation_button"),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Stop,
+                                contentDescription = "Arrêter la génération",
+                                tint = Color(0xFFFCA5A5),
+                                modifier = Modifier.size(14.dp),
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = "Arrêter",
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    color = Color(0xFFFCA5A5),
+                                    fontWeight = FontWeight.SemiBold,
+                                ),
+                            )
+                        }
+                    }
+                }
             }
             Spacer(modifier = Modifier.height(4.dp))
             if (partialText.isBlank()) {

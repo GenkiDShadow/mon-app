@@ -35,12 +35,25 @@ object LudoSoundEngine {
         }
     }
 
+    fun playBonusSix(muted: Boolean = false) {
+        if (muted) return
+        scope.launch {
+            playTone(freqHz = 587.33, durationMs = 60, gain = 0.34)
+            delay(50)
+            playTone(freqHz = 783.99, durationMs = 65, gain = 0.36)
+            delay(50)
+            playTone(freqHz = 1046.50, durationMs = 110, gain = 0.38)
+        }
+    }
+
     fun playCapture(muted: Boolean = false) {
         if (muted) return
         scope.launch {
-            playTone(freqHz = 620.0, durationMs = 70, gain = 0.34)
+            playTone(freqHz = 740.0, durationMs = 65, gain = 0.36)
+            delay(55)
+            playTone(freqHz = 493.88, durationMs = 75, gain = 0.38)
             delay(60)
-            playTone(freqHz = 310.0, durationMs = 130, gain = 0.38)
+            playTone(freqHz = 261.63, durationMs = 145, gain = 0.40)
         }
     }
 

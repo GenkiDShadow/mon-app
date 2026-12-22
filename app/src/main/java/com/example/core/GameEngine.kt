@@ -78,16 +78,18 @@ object GameEngine {
             playerUids.take(4).forEach { uid ->
                 val arr = tokensObj?.optJSONArray(uid)
                 val list = if (arr != null && arr.length() == 4) {
-                    List(4) { i -> arr.optInt(i, -1) }
+                    List(4) { i -> arr.optInt(i, -1).coerceIn(-1, 56) }
                 } else {
                     listOf(-1, -1, -1, -1)
                 }
                 tokens[uid] = list
             }
+            val safeDice = obj.optInt("dice", 0).coerceIn(0, 6)
+            val safeHasRolled = obj.optBoolean("hasRolled", false) && safeDice in 1..6
             LudoState(
                 tokens = tokens,
-                dice = obj.optInt("dice", 0),
-                hasRolled = obj.optBoolean("hasRolled", false),
+                dice = safeDice,
+                hasRolled = safeHasRolled,
                 lastEvent = obj.optString("lastEvent", ""),
             )
         } catch (_: Exception) {
@@ -102,16 +104,29 @@ object GameEngine {
             tokensObj.put(uid, JSONArray(list))
         }
         obj.put("tokens", tokensObj)
-        obj.put("dice", state.dice)
-        obj.put("hasRolled", state.hasRolled)
+        obj.put("dice", state.dice.coerceIn(0, 6))
+        obj.put("hasRolled", state.hasRolled && state.dice in 1..6)
         obj.put("lastEvent", state.lastEvent)
         return obj.toString()
     }
 
     fun canMoveLudoToken(currentPos: Int, dice: Int): Boolean {
-        if (dice !in 1..6 || currentPos >= 56) return false
+        if (dice !in 1..6 || currentPos !in -1..55) return false
         if (currentPos == -1) return dice == 6
         return currentPos + dice <= 56
+    }
+
+    fun getMovableLudoTokenIndices(state: LudoState, uid: String): List<Int> {
+        if (!state.hasRolled || state.dice !in 1..6) return emptyList()
+        val playerTokens = state.tokens[uid] ?: return emptyList()
+        return playerTokens.mapIndexedNotNull { idx, pos ->
+            if (canMoveLudoToken(pos, state.dice)) idx else null
+        }
+    }
+
+    fun isLudoGameWon(state: LudoState, uid: String): Boolean {
+        val tokens = state.tokens[uid] ?: return false
+        return tokens.size == 4 && tokens.all { it >= 56 }
     }
 
     fun rollLudoDice(
@@ -119,20 +134,30 @@ object GameEngine {
         playerUids: List<String>,
         playerNames: Map<String, String>,
         currentTurnIndex: Int,
+        forcedRoll: Int? = null,
     ): Pair<LudoState, Int> {
         if (playerUids.isEmpty()) return state to 0
         val idx = currentTurnIndex.mod(playerUids.size)
         val uid = playerUids[idx]
+        // Prevent double-rolling when a valid roll is still waiting for a token move
+        if (state.hasRolled && state.dice in 1..6) return state to idx
+        // Prevent rolling after victory
+        if (isLudoGameWon(state, uid)) return state to idx
+
         val name = playerNames[uid] ?: "Joueur"
-        val rolled = Random.nextInt(1, 7)
+        val rolled = forcedRoll?.coerceIn(1, 6) ?: Random.nextInt(1, 7)
         val playerTokens = state.tokens[uid] ?: listOf(-1, -1, -1, -1)
         val anyMovable = playerTokens.any { canMoveLudoToken(it, rolled) }
         return if (!anyMovable) {
-            val nextTurn = (idx + 1).mod(playerUids.size)
+            val nextTurn = if (rolled == 6) idx else (idx + 1).mod(playerUids.size)
             val nextState = state.copy(
                 dice = rolled,
                 hasRolled = false,
-                lastEvent = "$name a fait $rolled — aucun coup possible.",
+                lastEvent = if (rolled == 6) {
+                    "$name a fait 6 mais aucun pion ne peut bouger — rejouez !"
+                } else {
+                    "$name a fait $rolled — aucun coup possible."
+                },
             )
             nextState to nextTurn
         } else {
@@ -155,6 +180,10 @@ object GameEngine {
         if (playerUids.isEmpty()) return Triple(state, 0, null)
         val idx = currentTurnIndex.mod(playerUids.size)
         val uid = playerUids[idx]
+        // Enforce roll-before-move and lock after victory
+        if (!state.hasRolled || state.dice !in 1..6 || isLudoGameWon(state, uid)) {
+            return Triple(state, idx, null)
+        }
         val name = playerNames[uid] ?: "Joueur"
         val dice = state.dice
         val myTokens = (state.tokens[uid] ?: listOf(-1, -1, -1, -1)).toMutableList()
@@ -168,7 +197,8 @@ object GameEngine {
         val updatedTokens = state.tokens.toMutableMap()
         updatedTokens[uid] = myTokens
 
-        var capturedMsg = ""
+        var capturedCount = 0
+        val capturedNames = linkedSetOf<String>()
         if (newPos in 0..50) {
             val myAbs = toAbsoluteTrackIndex(idx, newPos)
             if (myAbs !in LUDO_SAFE_SQUARES) {
@@ -180,7 +210,8 @@ object GameEngine {
                             if (oppPos in 0..50 && toAbsoluteTrackIndex(oppIdx, oppPos) == myAbs) {
                                 oppTokens[tIdx] = -1
                                 changed = true
-                                capturedMsg = " (capture de ${playerNames[oppUid] ?: "adversaire"} !)"
+                                capturedCount++
+                                capturedNames.add(playerNames[oppUid] ?: "adversaire")
                             }
                         }
                         if (changed) updatedTokens[oppUid] = oppTokens
@@ -188,14 +219,21 @@ object GameEngine {
                 }
             }
         }
+        val capturedMsg = when {
+            capturedCount == 0 -> ""
+            capturedCount == 1 -> " (capture de ${capturedNames.first()} !)"
+            else -> " (capture de $capturedCount pions : ${capturedNames.joinToString(", ")} !)"
+        }
 
         val won = myTokens.all { it >= 56 }
-        val extraTurn = dice == 6 || newPos == 56
+        val extraTurn = dice == 6 || newPos == 56 || capturedCount > 0
         val nextTurn = if (won || extraTurn) idx else (idx + 1).mod(playerUids.size)
         val event = when {
             won -> "🏆 $name remporte la partie de Ludo !"
-            extraTurn -> "$name joue un pion$capturedMsg et rejoue !"
-            else -> "$name avance son pion$capturedMsg."
+            capturedCount > 0 -> "$name joue un pion$capturedMsg et rejoue !"
+            newPos == 56 -> "$name fait rentrer un pion au but et rejoue !"
+            extraTurn -> "$name joue un pion et rejoue !"
+            else -> "$name avance son pion."
         }
         return Triple(
             state.copy(tokens = updatedTokens, dice = 0, hasRolled = false, lastEvent = event),

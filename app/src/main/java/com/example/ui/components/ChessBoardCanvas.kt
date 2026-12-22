@@ -38,6 +38,7 @@ import androidx.compose.material.icons.rounded.Psychology
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.ScreenRotation
 import androidx.compose.material.icons.rounded.SwapHoriz
+import androidx.compose.material.icons.rounded.Timer
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -53,9 +54,11 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -97,6 +100,27 @@ private val ChessGoldTrim = Color(0xFFD4AF37)
 private val ChessHighlightLast = Color(0xFFFACC15)
 private val ChessHighlightSelected = Color(0xFFF59E0B)
 
+internal fun chessMoveAnimKey(
+    moveCount: Int,
+    lastFrom: Int,
+    lastTo: Int,
+    lastMoveNotation: String,
+): String = "$moveCount:$lastFrom:$lastTo:$lastMoveNotation"
+
+internal fun shouldAnimateChessMove(
+    moveCount: Int,
+    lastFrom: Int,
+    lastTo: Int,
+    lastMoveNotation: String,
+    highestSeenMoveCount: Int,
+    animatedMoveKeys: Set<String>,
+): Boolean {
+    if (moveCount <= 0 || lastFrom !in 0..63 || lastTo !in 0..63) return false
+    if (moveCount < highestSeenMoveCount) return false
+    val key = chessMoveAnimKey(moveCount, lastFrom, lastTo, lastMoveNotation)
+    return key !in animatedMoveKeys
+}
+
 @Composable
 fun ChessBoardSection(
     game: GroupGame,
@@ -105,6 +129,7 @@ fun ChessBoardSection(
     isAiThinking: Boolean = false,
     onMakeMove: (fromSq: Int, toSq: Int, promotion: Char) -> Unit,
     onResign: () -> Unit = {},
+    onTimeout: (timedOutColor: String) -> Unit = {},
     onRematch: () -> Unit,
     onBackToGames: () -> Unit = {},
 ) {
@@ -138,32 +163,94 @@ fun ChessBoardSection(
     var pendingPromotion by remember(game.id) { mutableStateOf<Pair<Int, Int>?>(null) }
     var showResignDialog by remember(game.id) { mutableStateOf(false) }
 
-    // Smooth piece glide + capture ripple animations
-    var seenMoveCount by remember(game.id) { mutableIntStateOf(state.moves.size) }
+    var nowTickMs by remember(game.id) { mutableLongStateOf(System.currentTimeMillis()) }
+    var timeoutSentForMoveKey by remember(game.id) { mutableStateOf<String?>(null) }
+
+    val whiteRemainingMs = remember(state, nowTickMs) {
+        ChessEngine.remainingTimeMs(state, "W", nowTickMs)
+    }
+    val blackRemainingMs = remember(state, nowTickMs) {
+        ChessEngine.remainingTimeMs(state, "B", nowTickMs)
+    }
+
+    LaunchedEffect(game.id, state.turn, state.lastMoveTimestampMs, state.hasClock, isFinished) {
+        if (!state.hasClock || isFinished || state.lastMoveTimestampMs <= 0L) return@LaunchedEffect
+        val moveKey = "${state.moves.size}:${state.turn}:${state.lastMoveTimestampMs}"
+        while (true) {
+            val now = System.currentTimeMillis()
+            nowTickMs = now
+            val activeRem = ChessEngine.remainingTimeMs(state, state.turn, now)
+            if (activeRem <= 0L) {
+                if (timeoutSentForMoveKey != moveKey) {
+                    timeoutSentForMoveKey = moveKey
+                    onTimeout(state.turn)
+                }
+                break
+            }
+            delay(if (activeRem < 20_000L) 100L else 250L)
+        }
+    }
+
+    // Smooth piece glide + capture ripple animations — deduplicated per move key so each move animates ONCE
+    val initialMoveKey = remember(game.id) {
+        if (state.moves.isNotEmpty() && state.lastFrom in 0..63 && state.lastTo in 0..63) {
+            chessMoveAnimKey(state.moves.size, state.lastFrom, state.lastTo, state.moves.lastOrNull().orEmpty())
+        } else {
+            null
+        }
+    }
+    var highestSeenMoveCount by remember(game.id) { mutableIntStateOf(state.moves.size) }
+    val animatedMoveKeys = remember(game.id) {
+        mutableSetOf<String>().apply {
+            if (initialMoveKey != null) add(initialMoveKey)
+        }
+    }
     val slideAnim = remember(game.id) { Animatable(1f) }
     val captureRippleAnim = remember(game.id) { Animatable(1f) }
 
-    LaunchedEffect(game.id, state.moves.size) {
+    val currentMoveKey = chessMoveAnimKey(
+        moveCount = state.moves.size,
+        lastFrom = state.lastFrom,
+        lastTo = state.lastTo,
+        lastMoveNotation = state.moves.lastOrNull().orEmpty(),
+    )
+
+    LaunchedEffect(game.id, currentMoveKey) {
         selectedSq = null
         pendingPromotion = null
-        if (state.moves.size > seenMoveCount && state.lastFrom in 0..63 && state.lastTo in 0..63) {
-            seenMoveCount = state.moves.size
+        if (state.moves.isEmpty() && state.lastFrom < 0 && state.lastTo < 0) {
+            // Explicit rematch reset
+            highestSeenMoveCount = 0
+            animatedMoveKeys.clear()
+            slideAnim.snapTo(1f)
+            captureRippleAnim.snapTo(1f)
+            return@LaunchedEffect
+        }
+        val shouldAnimate = shouldAnimateChessMove(
+            moveCount = state.moves.size,
+            lastFrom = state.lastFrom,
+            lastTo = state.lastTo,
+            lastMoveNotation = state.moves.lastOrNull().orEmpty(),
+            highestSeenMoveCount = highestSeenMoveCount,
+            animatedMoveKeys = animatedMoveKeys,
+        )
+        if (shouldAnimate) {
+            animatedMoveKeys.add(currentMoveKey)
+            highestSeenMoveCount = maxOf(highestSeenMoveCount, state.moves.size)
             slideAnim.snapTo(0f)
             slideAnim.animateTo(
                 targetValue = 1f,
-                animationSpec = tween(durationMillis = 270, easing = FastOutSlowInEasing),
+                animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing),
             )
             if (state.moves.lastOrNull()?.contains('x') == true) {
                 captureRippleAnim.snapTo(0f)
                 captureRippleAnim.animateTo(
                     targetValue = 1f,
-                    animationSpec = tween(durationMillis = 320, easing = FastOutSlowInEasing),
+                    animationSpec = tween(durationMillis = 300, easing = FastOutSlowInEasing),
                 )
             }
         } else {
-            seenMoveCount = state.moves.size
-            slideAnim.snapTo(1f)
-            captureRippleAnim.snapTo(1f)
+            highestSeenMoveCount = maxOf(highestSeenMoveCount, state.moves.size)
         }
     }
 
@@ -336,6 +423,8 @@ fun ChessBoardSection(
             isTurn = !isFinished && ((flipped && state.turn == "W") || (!flipped && state.turn == "B")),
             capturedPieces = if (flipped) state.capturedByWhite else state.capturedByBlack,
             advantage = if (flipped) materialDiff else -materialDiff,
+            clockMs = if (state.hasClock) (if (flipped) whiteRemainingMs else blackRemainingMs) else null,
+            clockTestTag = "chess_clock_top",
         )
 
         Spacer(modifier = Modifier.height(8.dp))
@@ -621,6 +710,8 @@ fun ChessBoardSection(
             isTurn = !isFinished && ((flipped && state.turn == "B") || (!flipped && state.turn == "W")),
             capturedPieces = if (flipped) state.capturedByBlack else state.capturedByWhite,
             advantage = if (flipped) -materialDiff else materialDiff,
+            clockMs = if (state.hasClock) (if (flipped) blackRemainingMs else whiteRemainingMs) else null,
+            clockTestTag = "chess_clock_bottom",
         )
 
         Spacer(modifier = Modifier.height(8.dp))
@@ -1071,8 +1162,11 @@ private fun ChessPlayerBar(
     isTurn: Boolean,
     capturedPieces: String,
     advantage: Int,
+    clockMs: Long? = null,
+    clockTestTag: String = "chess_clock",
 ) {
     val primary = MaterialTheme.colorScheme.primary
+    val isLowTime = clockMs != null && clockMs < 20_000L
     Surface(
         color = if (isTurn) primary.copy(alpha = 0.18f) else MaterialTheme.colorScheme.surfaceVariant,
         shape = RoundedCornerShape(12.dp),
@@ -1089,7 +1183,7 @@ private fun ChessPlayerBar(
             horizontalArrangement = Arrangement.SpaceBetween,
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
                 Box(
                     modifier = Modifier
                         .size(14.dp)
@@ -1104,18 +1198,19 @@ private fun ChessPlayerBar(
                         color = YamiTextPrimary,
                         fontWeight = if (isTurn) FontWeight.Bold else FontWeight.Medium,
                     ),
+                    maxLines = 1,
                 )
-            }
-            Row(verticalAlignment = Alignment.CenterVertically) {
                 if (capturedPieces.isNotBlank()) {
+                    Spacer(modifier = Modifier.width(6.dp))
                     Text(
                         text = capturedPieces.map { ChessEngine.pieceSymbol(it) }.joinToString(""),
-                        fontSize = 13.sp,
+                        fontSize = 12.sp,
                         color = YamiTextSecondary,
+                        maxLines = 1,
                     )
                 }
                 if (advantage > 0) {
-                    Spacer(modifier = Modifier.width(6.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
                     Text(
                         text = "+$advantage",
                         style = MaterialTheme.typography.labelSmall.copy(
@@ -1123,6 +1218,46 @@ private fun ChessPlayerBar(
                             fontWeight = FontWeight.Bold,
                         ),
                     )
+                }
+            }
+            if (clockMs != null) {
+                val clockBg = when {
+                    isLowTime && isTurn -> YamiErrorRed
+                    isLowTime -> YamiErrorRed.copy(alpha = 0.25f)
+                    isTurn -> if (isWhiteSide) Color(0xFFF3ECE0) else Color(0xFF1F2937)
+                    else -> Color.Black.copy(alpha = 0.28f)
+                }
+                val clockFg = when {
+                    isLowTime && isTurn -> Color.White
+                    isLowTime -> Color(0xFFFCA5A5)
+                    isTurn -> if (isWhiteSide) Color(0xFF1E1B18) else Color.White
+                    else -> YamiTextSecondary
+                }
+                Surface(
+                    color = clockBg,
+                    shape = RoundedCornerShape(8.dp),
+                    modifier = Modifier.testTag(clockTestTag),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Timer,
+                            contentDescription = "Temps restant",
+                            tint = clockFg,
+                            modifier = Modifier.size(14.dp),
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = ChessEngine.formatClockMs(clockMs),
+                            style = MaterialTheme.typography.labelLarge.copy(
+                                color = clockFg,
+                                fontWeight = FontWeight.ExtraBold,
+                                fontFeatureSettings = "tnum",
+                            ),
+                        )
+                    }
                 }
             }
         }

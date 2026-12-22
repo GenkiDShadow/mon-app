@@ -146,10 +146,18 @@ fun onGoogleSignInClicked(
 fun signOut(
     credentialManager: CredentialManager,
     scope: CoroutineScope,
+    context: Context? = null,
     onSignOutComplete: () -> Unit = {},
 ) {
     scope.launch {
         withContext(NonCancellable) {
+            try {
+                if (context != null) {
+                    com.example.core.YamiMessagingService.unregisterCurrentToken(context.applicationContext)
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to unregister FCM token: ${e.message}")
+            }
             try {
                 credentialManager.clearCredentialState(ClearCredentialStateRequest())
             } catch (e: Exception) {

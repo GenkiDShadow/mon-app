@@ -557,7 +557,7 @@ fun ProfileTabScreen(
             item(key = "sign_out") {
                 Spacer(modifier = Modifier.height(6.dp))
                 OutlinedButton(
-                    onClick = { signOut(credentialManager, scope) },
+                    onClick = { signOut(credentialManager, scope, context) },
                     shape = RoundedCornerShape(14.dp),
                     modifier = Modifier
                         .fillMaxWidth()

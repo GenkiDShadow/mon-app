@@ -32,13 +32,21 @@ import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
 import com.google.firebase.firestore.snapshots
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.retryWhen
+import kotlinx.coroutines.flow.shareIn
 import kotlinx.coroutines.tasks.await
 import org.webrtc.IceCandidate
+import java.util.concurrent.ConcurrentHashMap
 
 class SocialAndCallRepository(
     private val db: FirebaseFirestore,
@@ -554,9 +562,11 @@ class SocialAndCallRepository(
     // endregion
 
     // region WebRTC Calls
-    fun observeMyCalls(userId: String): Flow<List<CallSession>> = flow {
-        val path = "calls"
-        emitAll(
+    fun observeMyCalls(userId: String): Flow<List<CallSession>> {
+        val key = "${System.identityHashCode(db)}|calls|$userId"
+        @Suppress("UNCHECKED_CAST")
+        return sharedMyCalls.getOrPut(key) {
+            val path = "calls"
             db.collection("calls")
                 .whereArrayContains("memberUids", userId)
                 .snapshots()
@@ -566,11 +576,18 @@ class SocialAndCallRepository(
                         DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
                     ).sortedByDescending { it.updatedAt ?: it.createdAt ?: Timestamp(0, 0) }
                 }
-                .catch { error ->
+                .retryWhen { error, attempt ->
                     unwrapAndLogFlowError(error, OperationType.LIST, path, userId)
-                    throw error
+                    if (isTransientFirestoreError(error) && attempt < 4) {
+                        delay((attempt + 1) * 2_000L)
+                        true
+                    } else {
+                        sharedMyCalls.remove(key)
+                        false
+                    }
                 }
-        )
+                .shareIn(sharedScope, SharingStarted.WhileSubscribed(5_000L), replay = 1)
+        } as Flow<List<CallSession>>
     }
 
     suspend fun createCall(
@@ -854,6 +871,22 @@ class SocialAndCallRepository(
     }
     // endregion
 
+    private fun isTransientFirestoreError(error: Throwable): Boolean {
+        if (com.example.core.QuotaGuard.isFirestorePaused || com.example.core.QuotaGuard.isQuotaError(error)) {
+            if (com.example.core.QuotaGuard.isQuotaError(error)) {
+                com.example.core.QuotaGuard.tripFirestore()
+            }
+            return false
+        }
+        val code = generateSequence(error) { it.cause }
+            .filterIsInstance<FirebaseFirestoreException>()
+            .firstOrNull()
+            ?.code
+        return code == FirebaseFirestoreException.Code.UNAVAILABLE ||
+            code == FirebaseFirestoreException.Code.DEADLINE_EXCEEDED ||
+            code == FirebaseFirestoreException.Code.ABORTED
+    }
+
     private fun unwrapAndLogFlowError(
         error: Throwable,
         operationType: OperationType,
@@ -867,6 +900,15 @@ class SocialAndCallRepository(
         val toLog = firestoreError ?: (error as? Exception)
         if (toLog != null && auth.currentUser?.uid == expectedUid) {
             handleFirestoreError(toLog, operationType, path)
+        }
+    }
+
+    companion object {
+        private val sharedScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        private val sharedMyCalls = ConcurrentHashMap<String, Flow<*>>()
+
+        fun clearSharedListeners() {
+            sharedMyCalls.clear()
         }
     }
 }

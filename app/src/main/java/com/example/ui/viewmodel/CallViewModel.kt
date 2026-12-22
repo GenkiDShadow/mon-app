@@ -1,440 +1,46 @@
 package com.example.ui.viewmodel
 
 import android.content.Context
-import android.graphics.Bitmap
-import android.net.Uri
 import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.core.AudioOutputRoute
+import com.example.core.CallQualityState
 import com.example.core.CallSoundEngine
-import com.example.core.ImageUtils
-import com.example.core.MediaUtils
-import com.example.core.MediaValidationResult
 import com.example.core.MicCapturePreset
-import com.example.core.StickerLabUtils
-import com.example.core.StickerShape
+import com.example.core.NetworkMonitor
 import com.example.core.WebRtcCallManager
+import com.example.core.YamiAppVisibilityTracker
+import com.example.core.YamiCallService
+import com.example.core.YamiNotificationHelper
 import com.example.core.YamiUserSettings
-import com.example.data.AiChatService
-import com.example.data.OutgoingAttachment
 import com.example.data.SocialAndCallRepository
-import com.example.model.AttachmentType
 import com.example.model.CallSession
 import com.example.model.CallStatus
 import com.example.model.CallType
 import com.example.model.Conversation
-import com.example.model.FriendStatus
-import com.example.model.GroupCallMeshSignal
-import com.example.model.SekaiComment
-import com.example.model.SekaiPost
-import com.example.model.StickerItem
-import com.example.model.UiState
 import com.example.model.UserDirectoryEntry
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
-import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.webrtc.PeerConnection
 import org.webrtc.SurfaceViewRenderer
-
-class SekaiViewModel(
-    private val socialRepo: SocialAndCallRepository,
-    private val aiChatService: AiChatService,
-    private val currentUserId: String,
-) : ViewModel() {
-
-    private val _pendingAttachment = MutableStateFlow<OutgoingAttachment?>(null)
-    val pendingAttachment: StateFlow<OutgoingAttachment?> = _pendingAttachment.asStateFlow()
-
-    private val _isProcessing = MutableStateFlow(false)
-    val isProcessing: StateFlow<Boolean> = _isProcessing.asStateFlow()
-
-    private val _feedback = MutableStateFlow<String?>(null)
-    val feedback: StateFlow<String?> = _feedback.asStateFlow()
-
-    private val _error = MutableStateFlow<String?>(null)
-    val error: StateFlow<String?> = _error.asStateFlow()
-
-    val postsState: StateFlow<UiState<List<SekaiPost>>> =
-        socialRepo.observeSekaiPosts(currentUserId)
-            .map<List<SekaiPost>, UiState<List<SekaiPost>>> { UiState.Success(it) }
-            .catch { err ->
-                val fs = unwrapFirestoreException(err)
-                if (fs == null && err is CancellationException) throw err
-                emit(UiState.Error((fs ?: err).localizedMessage ?: "Impossible de charger Sekaï."))
-            }
-            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), UiState.Loading)
-
-    val myStickers: StateFlow<List<StickerItem>> =
-        socialRepo.observeMyStickers(currentUserId)
-            .catch { err ->
-                if (isPureCancellation(err)) throw err
-                emit(emptyList())
-            }
-            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyList())
-
-    private val _activeCommentsPostId = MutableStateFlow<String?>(null)
-    private val _activeComments = MutableStateFlow<List<SekaiComment>>(emptyList())
-    val activeComments: StateFlow<List<SekaiComment>> = _activeComments.asStateFlow()
-    private val _replyingToComment = MutableStateFlow<SekaiComment?>(null)
-    val replyingToComment: StateFlow<SekaiComment?> = _replyingToComment.asStateFlow()
-    private var commentsJob: Job? = null
-
-    fun clearError() { _error.value = null }
-    fun clearFeedback() { _feedback.value = null }
-    fun clearAttachment() { _pendingAttachment.value = null }
-    fun setReplyingToComment(comment: SekaiComment?) { _replyingToComment.value = comment }
-
-    fun attachMedia(context: Context, uri: Uri) {
-        viewModelScope.launch {
-            _isProcessing.value = true
-            try {
-                when (val res = MediaUtils.preparePickedMedia(context, uri)) {
-                    is MediaValidationResult.ValidImage -> {
-                        _pendingAttachment.value = OutgoingAttachment(
-                            type = AttachmentType.IMAGE,
-                            name = res.fileName,
-                            sizeBytes = res.sizeBytes,
-                            imageBase64 = res.imageBase64,
-                        )
-                    }
-                    is MediaValidationResult.ValidVideo -> {
-                        _pendingAttachment.value = OutgoingAttachment(
-                            type = AttachmentType.VIDEO,
-                            name = res.fileName,
-                            sizeBytes = res.sizeBytes,
-                            videoThumbnailBase64 = res.thumbnailBase64,
-                            localMediaUri = res.localUriString,
-                        )
-                    }
-                    is MediaValidationResult.Invalid -> _error.value = res.reason
-                }
-            } finally {
-                _isProcessing.value = false
-            }
-        }
-    }
-
-    fun attachCustomImageBase64(fileName: String, sizeBytes: Long, base64: String) {
-        _pendingAttachment.value = OutgoingAttachment(
-            type = AttachmentType.IMAGE,
-            name = fileName,
-            sizeBytes = sizeBytes,
-            imageBase64 = base64,
-        )
-    }
-
-    fun attachSticker(sticker: StickerItem) {
-        _pendingAttachment.value = OutgoingAttachment(
-            type = AttachmentType.STICKER,
-            name = sticker.name,
-            stickerId = sticker.id,
-            stickerBase64 = sticker.imageBase64,
-        )
-    }
-
-    fun publishPost(
-        author: UserDirectoryEntry,
-        rawText: String,
-        mentionedUids: List<String> = emptyList(),
-        onPublished: () -> Unit,
-    ) {
-        val att = _pendingAttachment.value ?: OutgoingAttachment()
-        publishFromStudio(author, rawText, att, mentionedUids, onPublished)
-    }
-
-    fun publishFromStudio(
-        author: UserDirectoryEntry,
-        rawText: String,
-        attachment: OutgoingAttachment,
-        mentionedUids: List<String> = emptyList(),
-        onPublished: () -> Unit,
-    ) {
-        val text = rawText.trim()
-        if (text.isEmpty() && attachment.type == AttachmentType.NONE) return
-
-        viewModelScope.launch {
-            _isProcessing.value = true
-            val result = socialRepo.createSekaiPost(author, text, attachment, mentionedUids)
-            _isProcessing.value = false
-            result.onSuccess {
-                _pendingAttachment.value = null
-                _feedback.value = "Publication partagée sur Sekaï !"
-                onPublished()
-            }.onFailure { err ->
-                _error.value = err.localizedMessage ?: "Publication impossible."
-            }
-        }
-    }
-
-    fun refreshFeed(context: Context) {
-        viewModelScope.launch {
-            val cleared = MediaUtils.clearSekaiVideoCache(context)
-            _feedback.value = if (cleared > 0) {
-                "Fil actualisé • cache vidéo vidé ($cleared)."
-            } else {
-                "Fil Sekaï actualisé."
-            }
-        }
-    }
-
-    fun downloadPostMedia(context: Context, post: SekaiPost) {
-        viewModelScope.launch {
-            when (post.parsedAttachmentType) {
-                AttachmentType.IMAGE -> {
-                    val b64 = post.imageBase64 ?: return@launch
-                    MediaUtils.saveImageBase64ToGallery(context, b64, post.attachmentName)
-                        .onSuccess { _feedback.value = it }
-                        .onFailure { _error.value = it.localizedMessage ?: "Téléchargement impossible." }
-                }
-                AttachmentType.VIDEO -> {
-                    _isProcessing.value = true
-                    val uriRes = socialRepo.resolveSekaiPlayableVideoUri(context, post)
-                    val uri = uriRes.getOrElse {
-                        _isProcessing.value = false
-                        _error.value = it.localizedMessage ?: "Vidéo indisponible."
-                        return@launch
-                    }
-                    MediaUtils.saveVideoUriToGallery(context, uri.toString(), post.attachmentName)
-                        .onSuccess { _feedback.value = it }
-                        .onFailure { _error.value = it.localizedMessage ?: "Téléchargement impossible." }
-                    _isProcessing.value = false
-                }
-                else -> Unit
-            }
-        }
-    }
-
-    fun toggleLike(postId: String) {
-        viewModelScope.launch {
-            socialRepo.toggleLikePost(postId).onFailure { err ->
-                _error.value = err.localizedMessage ?: "Action impossible."
-            }
-        }
-    }
-
-    fun deletePost(postId: String) {
-        viewModelScope.launch {
-            socialRepo.deleteSekaiPost(postId).onFailure { err ->
-                _error.value = err.localizedMessage ?: "Suppression impossible."
-            }
-        }
-    }
-
-    fun openCommentsForPost(postId: String?) {
-        commentsJob?.cancel()
-        _activeCommentsPostId.value = postId
-        _activeComments.value = emptyList()
-        _replyingToComment.value = null
-        if (postId == null) return
-        commentsJob = viewModelScope.launch {
-            socialRepo.observeComments(postId, currentUserId)
-                .catch { err ->
-                    if (isPureCancellation(err)) throw err
-                    Log.w("SekaiVM", "Comments observe failed", err)
-                }
-                .collect { _activeComments.value = it }
-        }
-    }
-
-    fun addComment(postId: String, authorName: String, rawText: String) {
-        val text = rawText.trim()
-        if (text.isEmpty()) return
-        val parent = _replyingToComment.value
-        viewModelScope.launch {
-            _replyingToComment.value = null
-            socialRepo.addSekaiComment(
-                postId = postId,
-                authorName = authorName,
-                text = text,
-                parentCommentId = parent?.id,
-                replyToAuthorName = parent?.authorName,
-            ).onFailure { err ->
-                _error.value = err.localizedMessage ?: "Commentaire impossible."
-            }
-        }
-    }
-
-    fun saveOtherStickerToMyStock(post: SekaiPost) {
-        val base64 = post.stickerBase64 ?: return
-        viewModelScope.launch {
-            socialRepo.saveStickerToStock(
-                name = post.attachmentName ?: "Sticker de ${post.authorName}",
-                shape = StickerShape.CIRCLE,
-                imageBase64 = base64,
-                sourceAuthorName = post.authorName,
-            ).onSuccess {
-                _feedback.value = "Sticker ajouté à votre stock !"
-            }.onFailure { err ->
-                _error.value = err.localizedMessage ?: "Impossible d'ajouter ce sticker."
-            }
-        }
-    }
-
-    suspend fun resolvePlayableVideoUri(context: Context, post: SekaiPost): Result<Uri> =
-        socialRepo.resolveSekaiPlayableVideoUri(context, post)
-}
-
-class StatusesViewModel(
-    private val socialRepo: SocialAndCallRepository,
-    private val currentUserId: String,
-) : ViewModel() {
-
-    private val _isBusy = MutableStateFlow(false)
-    val isBusy: StateFlow<Boolean> = _isBusy.asStateFlow()
-
-    private val _error = MutableStateFlow<String?>(null)
-    val error: StateFlow<String?> = _error.asStateFlow()
-
-    val statusesState: StateFlow<UiState<List<FriendStatus>>> =
-        socialRepo.observeFriendStatuses(currentUserId)
-            .map<List<FriendStatus>, UiState<List<FriendStatus>>> { UiState.Success(it) }
-            .catch { err ->
-                val fs = unwrapFirestoreException(err)
-                if (fs == null && err is CancellationException) throw err
-                emit(UiState.Error((fs ?: err).localizedMessage ?: "Impossible de charger les statuts."))
-            }
-            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), UiState.Loading)
-
-    fun clearError() { _error.value = null }
-
-    fun publishStatus(
-        context: Context,
-        author: UserDirectoryEntry,
-        text: String,
-        backgroundHex: String,
-        photoUri: Uri?,
-        onDone: () -> Unit,
-    ) {
-        viewModelScope.launch {
-            _isBusy.value = true
-            try {
-                val imageBase64 = if (photoUri != null) {
-                    val info = MediaUtils.inspectUri(context, photoUri)
-                    if (info.sizeBytes > MediaUtils.MAX_IMAGE_BYTES) {
-                        _error.value = "L'image du statut ne doit pas dépasser 5 Mo."
-                        return@launch
-                    }
-                    ImageUtils.encodeUriToCompressedBase64(context, photoUri)
-                } else {
-                    null
-                }
-                socialRepo.createFriendStatus(author, text, backgroundHex, imageBase64)
-                    .onSuccess { onDone() }
-                    .onFailure { err -> _error.value = err.localizedMessage ?: "Création du statut impossible." }
-            } finally {
-                _isBusy.value = false
-            }
-        }
-    }
-
-    fun markViewed(
-        statusId: String,
-        viewer: UserDirectoryEntry? = null,
-        readReceiptsEnabled: Boolean = true,
-    ) {
-        viewModelScope.launch {
-            socialRepo.markStatusViewed(statusId, viewer, readReceiptsEnabled)
-        }
-    }
-
-    fun toggleLikeStatus(statusId: String) {
-        viewModelScope.launch {
-            socialRepo.toggleLikeStatus(statusId)
-                .onFailure { err -> _error.value = err.localizedMessage ?: "Action impossible." }
-        }
-    }
-
-    fun deleteStatus(statusId: String) {
-        viewModelScope.launch {
-            socialRepo.deleteStatus(statusId)
-        }
-    }
-}
-
-class StickerStockViewModel(
-    private val socialRepo: SocialAndCallRepository,
-    private val currentUserId: String,
-) : ViewModel() {
-
-    private val _isSaving = MutableStateFlow(false)
-    val isSaving: StateFlow<Boolean> = _isSaving.asStateFlow()
-
-    private val _error = MutableStateFlow<String?>(null)
-    val error: StateFlow<String?> = _error.asStateFlow()
-
-    val myStickers: StateFlow<List<StickerItem>> =
-        socialRepo.observeMyStickers(currentUserId)
-            .catch { err ->
-                if (isPureCancellation(err)) throw err
-                emit(emptyList())
-            }
-            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyList())
-
-    fun clearError() { _error.value = null }
-
-    fun createStickerFromBitmap(
-        sourceBitmap: Bitmap,
-        name: String,
-        shape: StickerShape,
-        zoom: Float,
-        offsetX: Float,
-        offsetY: Float,
-        borderColorArgb: Int?,
-        onSaved: () -> Unit,
-    ) {
-        viewModelScope.launch {
-            _isSaving.value = true
-            try {
-                val encoded = StickerLabUtils.renderStickerToBase64(
-                    source = sourceBitmap,
-                    shape = shape,
-                    zoom = zoom,
-                    offsetXFraction = offsetX,
-                    offsetYFraction = offsetY,
-                    borderColorArgb = borderColorArgb,
-                )
-                if (encoded == null) {
-                    _error.value = "Impossible de compresser le sticker."
-                    return@launch
-                }
-                socialRepo.saveStickerToStock(
-                    name = name,
-                    shape = shape,
-                    imageBase64 = encoded,
-                    sourceAuthorName = null,
-                ).onSuccess { onSaved() }
-                    .onFailure { err -> _error.value = err.localizedMessage ?: "Échec de l'enregistrement." }
-            } finally {
-                _isSaving.value = false
-            }
-        }
-    }
-
-    fun deleteSticker(stickerId: String) {
-        viewModelScope.launch {
-            socialRepo.deleteSticker(stickerId)
-        }
-    }
-}
 
 class CallViewModel(
     private val appContext: Context,
     private val socialRepo: SocialAndCallRepository,
     private val currentUserId: String,
     private val settingsFlow: Flow<YamiUserSettings> = flowOf(YamiUserSettings()),
+    private val blockedUidsFlow: Flow<List<String>> = flowOf(emptyList()),
 ) : ViewModel() {
 
     private val _activeCall = MutableStateFlow<CallSession?>(null)
@@ -448,6 +54,12 @@ class CallViewModel(
 
     private val _callDurationSeconds = MutableStateFlow(0L)
     val callDurationSeconds: StateFlow<Long> = _callDurationSeconds.asStateFlow()
+
+    private val _callQuality = MutableStateFlow(CallQualityState())
+    val callQuality: StateFlow<CallQualityState> = _callQuality.asStateFlow()
+
+    private val _isMinimized = MutableStateFlow(false)
+    val isMinimized: StateFlow<Boolean> = _isMinimized.asStateFlow()
 
     private val _isMuted = MutableStateFlow(false)
     val isMuted: StateFlow<Boolean> = _isMuted.asStateFlow()
@@ -482,25 +94,51 @@ class CallViewModel(
     private val soundEngine = CallSoundEngine(appContext)
     private var rtcManager: WebRtcCallManager? = null
     private var iceObserverJob: Job? = null
-    private var meshObserverJob: Job? = null
     private var durationTimerJob: Job? = null
+    private var ringTimeoutJob: Job? = null
+    private var directConnectTimeoutJob: Job? = null
+    private var networkObserverJob: Job? = null
+    private var statsPollingJob: Job? = null
+    private var isIceConnected: Boolean = false
     private var ringingCallId: String? = null
-    private var handledOfferForCallId: String? = null
-    private var handledAnswerForCallId: String? = null
+    private var lastHandledOfferSdp: String? = null
+    private var lastHandledAnswerSdp: String? = null
     private var pendingAutoAcceptCallId: String? = null
     private var hasJoinedCurrentGroupCall: Boolean = false
     private val addedCandidateIds = mutableSetOf<String>()
-    private val handledMeshSignalIds = mutableSetOf<String>()
     private val dismissedGroupCallIds = mutableSetOf<String>()
+
+    private val meshCoordinator = GroupCallMeshCoordinator(
+        socialRepo = socialRepo,
+        scope = viewModelScope,
+        currentUserId = currentUserId,
+        onConnectionStateLabel = { label ->
+            _iceConnectionState.value = label
+            updateForegroundServiceNotification(label)
+        },
+        onConnectedStarted = {
+            startDurationTimerIfNeeded()
+            startStatsPollingIfNeeded()
+        },
+        onPeerFailed = {
+            _callError.value = "Connexion directe impossible avec un participant sur ce réseau."
+        },
+    )
 
     init {
         viewModelScope.launch {
-            socialRepo.observeMyCalls(currentUserId)
-                .catch { err ->
+            combine(
+                socialRepo.observeMyCalls(currentUserId)
+                    .catch { err ->
+                        if (isPureCancellation(err)) throw err
+                        Log.w("CallVM", "Observe calls error", err)
+                    },
+                blockedUidsFlow.catch { err ->
                     if (isPureCancellation(err)) throw err
-                    Log.w("CallVM", "Observe calls error", err)
-                }
-                .collect { calls ->
+                    emit(emptyList())
+                },
+            ) { calls, blocked -> calls to blocked.toSet() }
+                .collect { (calls, blockedSet) ->
                     val now = System.currentTimeMillis()
                     val groupCalls = calls
                         .filter { call ->
@@ -538,6 +176,7 @@ class CallViewModel(
                     } else {
                         val incomingDirect = calls.firstOrNull { call ->
                             !call.isGroupCall &&
+                                call.callerUid !in blockedSet &&
                                 call.parsedStatus == CallStatus.RINGING &&
                                 call.calleeUid == currentUserId &&
                                 (now - (call.createdAt?.toDate()?.time ?: now)) < 90_000L
@@ -553,6 +192,7 @@ class CallViewModel(
                         val incoming = incomingDirect ?: incomingGroup
                         if (incoming != null) {
                             _activeCall.value = incoming
+                            _isMinimized.value = false
                             _iceConnectionState.value = if (incoming.isGroupCall) {
                                 "Appel de groupe entrant..."
                             } else {
@@ -563,6 +203,7 @@ class CallViewModel(
                                 acceptIncomingCall()
                             } else {
                                 startRingingIfNeeded(incoming.id, isIncoming = true)
+                                startRingTimeout(incoming.id, isCaller = false)
                             }
                         }
                     }
@@ -577,6 +218,10 @@ class CallViewModel(
         } else {
             pendingAutoAcceptCallId = callId
         }
+    }
+
+    fun setMinimized(minimized: Boolean) {
+        _isMinimized.value = minimized
     }
 
     fun clearCallError() { _callError.value = null }
@@ -647,10 +292,14 @@ class CallViewModel(
                 )
                 _activeCall.value = tempSession
                 startRingingIfNeeded(callId, isIncoming = false)
+                startRingTimeout(callId, isCaller = true)
                 val manager = ensureRtcManager(callId, isCaller = true, members = tempSession.memberUids)
                 manager.startSession(isVideo = callType == CallType.VIDEO)
                 refreshExternalHeadsetFlag(manager)
+                startCallForegroundService(tempSession, "Sonnerie en cours...")
+                startNetworkHandoverObserver()
                 manager.createOffer { offerSdp ->
+                    lastHandledOfferSdp = offerSdp
                     viewModelScope.launch {
                         socialRepo.setCallOffer(callId, offerSdp)
                     }
@@ -713,7 +362,9 @@ class CallViewModel(
                 val manager = ensureRtcManager(callId, isCaller = true, members = members)
                 manager.startGroupSession(isVideo = callType == CallType.VIDEO)
                 refreshExternalHeadsetFlag(manager)
-                startObservingMeshSignals(session, manager)
+                startCallForegroundService(session, "Attente des membres...")
+                startNetworkHandoverObserver()
+                meshCoordinator.startObservingSignals(session, manager)
             }.onFailure { err ->
                 hasJoinedCurrentGroupCall = false
                 _callError.value = err.localizedMessage ?: "Impossible de démarrer l'appel de groupe."
@@ -731,6 +382,10 @@ class CallViewModel(
         val call = _activeCall.value ?: return
         soundEngine.stopRinging()
         ringingCallId = null
+        ringTimeoutJob?.cancel()
+        ringTimeoutJob = null
+        YamiNotificationHelper.cancelCallNotification(appContext, call.id)
+
         val isVideo = call.parsedCallType == CallType.VIDEO
         resetLocalCallControlDefaults(isVideo = isVideo, stateText = "Connexion...")
         startDurationTimerIfNeeded()
@@ -739,7 +394,10 @@ class CallViewModel(
             val manager = ensureRtcManager(call.id, isCaller = false, members = call.memberUids)
             manager.startGroupSession(isVideo = isVideo)
             refreshExternalHeadsetFlag(manager)
-            startObservingMeshSignals(call, manager)
+            startCallForegroundService(call, "Connecté au groupe")
+            startNetworkHandoverObserver()
+            startStatsPollingIfNeeded()
+            meshCoordinator.startObservingSignals(call, manager)
             viewModelScope.launch {
                 socialRepo.joinGroupCall(call.id)
                     .onSuccess { hasJoinedCurrentGroupCall = true }
@@ -756,8 +414,12 @@ class CallViewModel(
         val manager = ensureRtcManager(call.id, isCaller = false, members = call.memberUids)
         manager.startSession(isVideo = isVideo)
         refreshExternalHeadsetFlag(manager)
-        handledOfferForCallId = call.id
+        startCallForegroundService(call, "Connexion directe...")
+        startNetworkHandoverObserver()
+        startDirectConnectTimeout(call.id)
+        lastHandledOfferSdp = offerSdp
         manager.handleOfferAndCreateAnswer(offerSdp) { answerSdp ->
+            lastHandledAnswerSdp = answerSdp
             viewModelScope.launch {
                 socialRepo.setCallAnswerAndAccept(call.id, answerSdp)
             }
@@ -767,6 +429,7 @@ class CallViewModel(
 
     fun declineOrHangUp() {
         val call = _activeCall.value ?: return
+        YamiNotificationHelper.cancelCallNotification(appContext, call.id)
         if (call.isGroupCall) {
             val isJoined = currentUserId in call.joinedUids || hasJoinedCurrentGroupCall
             val othersJoined = call.joinedUids.any { it != currentUserId }
@@ -918,6 +581,8 @@ class CallViewModel(
     private fun resetLocalCallControlDefaults(isVideo: Boolean, stateText: String) {
         _iceConnectionState.value = stateText
         _callDurationSeconds.value = 0L
+        _callQuality.value = CallQualityState()
+        _isMinimized.value = false
         _isSpeakerOn.value = isVideo
         _audioRoute.value = if (isVideo) AudioOutputRoute.SPEAKER else AudioOutputRoute.EARPIECE
         _isMuted.value = false
@@ -933,6 +598,7 @@ class CallViewModel(
     }
 
     private fun startRingingIfNeeded(callId: String, isIncoming: Boolean) {
+        if (isIncoming && !YamiAppVisibilityTracker.isAppInForeground) return
         if (ringingCallId == callId) return
         ringingCallId = callId
         viewModelScope.launch {
@@ -952,6 +618,53 @@ class CallViewModel(
         }
     }
 
+    private fun startRingTimeout(callId: String, isCaller: Boolean) {
+        ringTimeoutJob?.cancel()
+        ringTimeoutJob = viewModelScope.launch {
+            delay(RING_TIMEOUT_MS)
+            val current = _activeCall.value
+            if (current != null && current.id == callId && current.parsedStatus == CallStatus.RINGING) {
+                if (isCaller) {
+                    _callError.value = "Aucune réponse."
+                }
+                YamiNotificationHelper.cancelCallNotification(appContext, callId)
+                cleanupRtc()
+                _activeCall.value = null
+                if (!current.isGroupCall) {
+                    socialRepo.updateCallStatus(callId, CallStatus.ENDED)
+                }
+            }
+        }
+    }
+
+    private fun startDirectConnectTimeout(callId: String) {
+        directConnectTimeoutJob?.cancel()
+        directConnectTimeoutJob = viewModelScope.launch {
+            delay(DIRECT_CONNECT_TIMEOUT_MS)
+            val current = _activeCall.value
+            if (current != null && current.id == callId && !current.isGroupCall && !isIceConnected) {
+                failDirectCall(
+                    call = current,
+                    message = "Connexion directe impossible sur ce réseau (délai dépassé).",
+                )
+            }
+        }
+    }
+
+    private fun failDirectCall(call: CallSession, message: String) {
+        if (_activeCall.value?.id != call.id) return
+        _iceConnectionState.value = "Connexion directe impossible"
+        _callError.value = message
+        YamiNotificationHelper.cancelCallNotification(appContext, call.id)
+        cleanupRtc()
+        _activeCall.value = null
+        if (!call.isGroupCall) {
+            viewModelScope.launch {
+                socialRepo.updateCallStatus(call.id, CallStatus.ENDED)
+            }
+        }
+    }
+
     private fun startDurationTimerIfNeeded() {
         if (durationTimerJob?.isActive == true) return
         durationTimerJob = viewModelScope.launch {
@@ -963,12 +676,88 @@ class CallViewModel(
         }
     }
 
+    private fun startStatsPollingIfNeeded() {
+        if (statsPollingJob?.isActive == true) return
+        statsPollingJob = viewModelScope.launch {
+            while (isActive) {
+                rtcManager?.sampleCallQuality { quality ->
+                    _callQuality.value = quality
+                }
+                delay(4_000L)
+            }
+        }
+    }
+
+    private fun startNetworkHandoverObserver() {
+        if (networkObserverJob?.isActive == true) return
+        networkObserverJob = viewModelScope.launch {
+            var lastToken: String? = null
+            NetworkMonitor.observeNetworkTokens(appContext).collect { token ->
+                if (token == "NONE") {
+                    lastToken = token
+                    return@collect
+                }
+                val prev = lastToken
+                lastToken = token
+                val call = _activeCall.value ?: return@collect
+                val mgr = rtcManager ?: return@collect
+                if (prev != null && prev != token && call.parsedStatus == CallStatus.ACCEPTED) {
+                    _iceConnectionState.value = "Changement réseau • Reconnexion..."
+                    updateForegroundServiceNotification("Reconnexion réseau...")
+                    mgr.restartIce(
+                        onNewOffer = { newOfferSdp ->
+                            lastHandledOfferSdp = newOfferSdp
+                            viewModelScope.launch {
+                                socialRepo.setCallOffer(call.id, newOfferSdp)
+                            }
+                        },
+                        onMeshOffer = { remoteUid, offerSdp ->
+                            viewModelScope.launch {
+                                socialRepo.sendMeshSignal(
+                                    callId = call.id,
+                                    toUid = remoteUid,
+                                    signalType = "OFFER",
+                                    payload = offerSdp,
+                                    memberUids = call.memberUids,
+                                )
+                            }
+                        },
+                    )
+                }
+            }
+        }
+    }
+
+    private fun startCallForegroundService(call: CallSession, statusLabel: String) {
+        val label = when {
+            call.isGroupCall -> call.conversationTitle.ifBlank { "Appel de groupe" }
+            call.callerUid == currentUserId -> call.calleeName
+            else -> call.callerName
+        }.ifBlank { "Appel Yami" }
+        YamiCallService.onHangupRequested = { declineOrHangUp() }
+        YamiCallService.startOrUpdate(
+            context = appContext,
+            callerName = label,
+            statusText = statusLabel,
+            isVideo = call.parsedCallType == CallType.VIDEO,
+        )
+    }
+
+    private fun updateForegroundServiceNotification(statusLabel: String) {
+        val call = _activeCall.value ?: return
+        if (rtcManager == null) return
+        startCallForegroundService(call, statusLabel)
+    }
+
     private fun handleCallUpdate(call: CallSession) {
         val isCaller = call.callerUid == currentUserId
         if (call.parsedStatus == CallStatus.ACCEPTED) {
             soundEngine.stopRinging()
             ringingCallId = null
+            ringTimeoutJob?.cancel()
+            ringTimeoutJob = null
             startDurationTimerIfNeeded()
+            startStatsPollingIfNeeded()
         }
 
         if (currentUserId in call.hostMutedUids && !_isMuted.value) {
@@ -980,123 +769,28 @@ class CallViewModel(
         if (call.isGroupCall) {
             val manager = rtcManager
             if (manager != null && (currentUserId in call.joinedUids || hasJoinedCurrentGroupCall)) {
-                reconcileGroupMeshPeers(call, manager)
+                meshCoordinator.reconcilePeers(call, manager)
             }
             return
         }
 
         if (isCaller && call.parsedStatus == CallStatus.ACCEPTED &&
-            !call.answerSdp.isNullOrBlank() && handledAnswerForCallId != call.id
+            !call.answerSdp.isNullOrBlank() && call.answerSdp != lastHandledAnswerSdp
         ) {
-            handledAnswerForCallId = call.id
-            _iceConnectionState.value = "Connexion établie..."
+            lastHandledAnswerSdp = call.answerSdp
+            _iceConnectionState.value = "Connexion directe..."
+            startDirectConnectTimeout(call.id)
             rtcManager?.setRemoteAnswer(call.answerSdp)
-        }
-    }
-
-    private fun reconcileGroupMeshPeers(call: CallSession, manager: WebRtcCallManager) {
-        val activePeers = call.joinedUids.filter { it != currentUserId }.toSet()
-        activePeers.forEach { remoteUid ->
-            if (!manager.hasMeshPeer(remoteUid) && currentUserId > remoteUid) {
-                manager.createMeshOffer(
-                    remoteUid = remoteUid,
-                    onIceCandidate = { cand ->
-                        viewModelScope.launch {
-                            socialRepo.sendMeshSignal(
-                                callId = call.id,
-                                toUid = remoteUid,
-                                signalType = "ICE",
-                                payload = cand.sdp,
-                                memberUids = call.memberUids,
-                                sdpMid = cand.sdpMid ?: "",
-                                sdpMLineIndex = cand.sdpMLineIndex,
-                            )
-                        }
-                    },
-                    onConnectionState = { state -> updateMeshConnectionLabel(state) },
-                    onOfferCreated = { sdp ->
-                        viewModelScope.launch {
-                            socialRepo.sendMeshSignal(
-                                callId = call.id,
-                                toUid = remoteUid,
-                                signalType = "OFFER",
-                                payload = sdp,
-                                memberUids = call.memberUids,
-                            )
-                        }
-                    },
-                )
-            }
-        }
-        call.memberUids.filter { it != currentUserId && it !in activePeers }.forEach { leftUid ->
-            if (manager.hasMeshPeer(leftUid)) {
-                manager.removeMeshPeer(leftUid)
-            }
-        }
-    }
-
-    private fun updateMeshConnectionLabel(state: PeerConnection.IceConnectionState) {
-        _iceConnectionState.value = when (state) {
-            PeerConnection.IceConnectionState.CONNECTED,
-            PeerConnection.IceConnectionState.COMPLETED -> {
-                startDurationTimerIfNeeded()
-                "Connecté en groupe"
-            }
-            PeerConnection.IceConnectionState.CHECKING -> "Connexion au groupe..."
-            PeerConnection.IceConnectionState.DISCONNECTED -> "Reconnexion..."
-            else -> _iceConnectionState.value
-        }
-    }
-
-    private fun startObservingMeshSignals(call: CallSession, manager: WebRtcCallManager) {
-        meshObserverJob?.cancel()
-        handledMeshSignalIds.clear()
-        meshObserverJob = viewModelScope.launch {
-            socialRepo.observeMeshSignals(call.id, currentUserId)
-                .catch { err ->
-                    if (isPureCancellation(err)) throw err
+        } else if (!isCaller && call.parsedStatus == CallStatus.ACCEPTED &&
+            !call.offerSdp.isNullOrBlank() && call.offerSdp != lastHandledOfferSdp
+        ) {
+            lastHandledOfferSdp = call.offerSdp
+            rtcManager?.handleOfferAndCreateAnswer(call.offerSdp) { answerSdp ->
+                lastHandledAnswerSdp = answerSdp
+                viewModelScope.launch {
+                    socialRepo.setCallAnswerAndAccept(call.id, answerSdp)
                 }
-                .collect { signals ->
-                    signals.forEach { sig ->
-                        if (sig.id in handledMeshSignalIds) return@forEach
-                        handledMeshSignalIds.add(sig.id)
-                        when (sig.signalType) {
-                            "OFFER" -> {
-                                manager.handleMeshOffer(
-                                    remoteUid = sig.fromUid,
-                                    offerSdp = sig.payload,
-                                    onIceCandidate = { cand ->
-                                        viewModelScope.launch {
-                                            socialRepo.sendMeshSignal(
-                                                callId = call.id,
-                                                toUid = sig.fromUid,
-                                                signalType = "ICE",
-                                                payload = cand.sdp,
-                                                memberUids = call.memberUids,
-                                                sdpMid = cand.sdpMid ?: "",
-                                                sdpMLineIndex = cand.sdpMLineIndex,
-                                            )
-                                        }
-                                    },
-                                    onConnectionState = { st -> updateMeshConnectionLabel(st) },
-                                    onAnswerCreated = { answerSdp ->
-                                        viewModelScope.launch {
-                                            socialRepo.sendMeshSignal(
-                                                callId = call.id,
-                                                toUid = sig.fromUid,
-                                                signalType = "ANSWER",
-                                                payload = answerSdp,
-                                                memberUids = call.memberUids,
-                                            )
-                                        }
-                                    },
-                                )
-                            }
-                            "ANSWER" -> manager.setMeshAnswer(sig.fromUid, sig.payload)
-                            "ICE" -> manager.addMeshIceCandidate(sig.fromUid, sig.sdpMid, sig.sdpMLineIndex, sig.payload)
-                        }
-                    }
-                }
+            }
         }
     }
 
@@ -1114,17 +808,47 @@ class CallViewModel(
                 }
             },
             onConnectionStateChanged = { state ->
-                _iceConnectionState.value = when (state) {
+                val label = when (state) {
                     PeerConnection.IceConnectionState.CONNECTED,
                     PeerConnection.IceConnectionState.COMPLETED -> {
+                        isIceConnected = true
+                        directConnectTimeoutJob?.cancel()
+                        directConnectTimeoutJob = null
                         startDurationTimerIfNeeded()
+                        startStatsPollingIfNeeded()
                         "Connecté"
                     }
-                    PeerConnection.IceConnectionState.CHECKING -> "Connexion en cours..."
-                    PeerConnection.IceConnectionState.DISCONNECTED -> "Reconnexion..."
-                    PeerConnection.IceConnectionState.FAILED,
+                    PeerConnection.IceConnectionState.CHECKING -> "Connexion directe..."
+                    PeerConnection.IceConnectionState.DISCONNECTED -> "Reconnexion directe..."
+                    PeerConnection.IceConnectionState.FAILED -> {
+                        val current = _activeCall.value
+                        if (current != null && !current.isGroupCall) {
+                            viewModelScope.launch {
+                                failDirectCall(
+                                    call = current,
+                                    message = "Connexion directe impossible sur ce réseau.",
+                                )
+                            }
+                        }
+                        "Connexion directe impossible"
+                    }
                     PeerConnection.IceConnectionState.CLOSED -> "Terminé"
                     else -> "Sonnerie..."
+                }
+                _iceConnectionState.value = label
+                updateForegroundServiceNotification(label)
+            },
+            onAudioDevicesChanged = { externalAvailable ->
+                _hasExternalHeadset.value = externalAvailable
+                if (externalAvailable && _audioRoute.value == AudioOutputRoute.EARPIECE) {
+                    setAudioRoute(AudioOutputRoute.BLUETOOTH)
+                } else if (!externalAvailable && _audioRoute.value == AudioOutputRoute.BLUETOOTH) {
+                    val fallback = if (_activeCall.value?.parsedCallType == CallType.VIDEO) {
+                        AudioOutputRoute.SPEAKER
+                    } else {
+                        AudioOutputRoute.EARPIECE
+                    }
+                    setAudioRoute(fallback)
                 }
             },
         )
@@ -1158,18 +882,29 @@ class CallViewModel(
     private fun cleanupRtc() {
         soundEngine.stopRinging()
         ringingCallId = null
+        ringTimeoutJob?.cancel()
+        ringTimeoutJob = null
+        directConnectTimeoutJob?.cancel()
+        directConnectTimeoutJob = null
+        isIceConnected = false
         durationTimerJob?.cancel()
         durationTimerJob = null
+        statsPollingJob?.cancel()
+        statsPollingJob = null
+        networkObserverJob?.cancel()
+        networkObserverJob = null
         _callDurationSeconds.value = 0L
+        _callQuality.value = CallQualityState()
+        _isMinimized.value = false
         iceObserverJob?.cancel()
         iceObserverJob = null
-        meshObserverJob?.cancel()
-        meshObserverJob = null
-        handledOfferForCallId = null
-        handledAnswerForCallId = null
+        meshCoordinator.reset()
+        lastHandledOfferSdp = null
+        lastHandledAnswerSdp = null
         hasJoinedCurrentGroupCall = false
         addedCandidateIds.clear()
-        handledMeshSignalIds.clear()
+        YamiCallService.onHangupRequested = null
+        YamiCallService.stop(appContext)
         rtcManager?.dispose()
         rtcManager = null
     }
@@ -1177,5 +912,10 @@ class CallViewModel(
     override fun onCleared() {
         super.onCleared()
         cleanupRtc()
+    }
+
+    private companion object {
+        const val RING_TIMEOUT_MS = 45_000L
+        const val DIRECT_CONNECT_TIMEOUT_MS = 20_000L
     }
 }

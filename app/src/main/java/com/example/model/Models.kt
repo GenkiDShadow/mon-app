@@ -83,6 +83,17 @@ enum class FriendRequestStatus {
     }
 }
 
+enum class SyncStatus {
+    SENDING,
+    SENT,
+    FAILED;
+
+    companion object {
+        fun fromRaw(raw: String?): SyncStatus =
+            entries.firstOrNull { it.name == raw } ?: SENT
+    }
+}
+
 @Keep
 @IgnoreExtraProperties
 data class UserDirectoryEntry(
@@ -188,6 +199,8 @@ data class Conversation(
 
     fun unreadCountFor(uid: String): Int = (unreadCountsByUid[uid] ?: 0).coerceAtLeast(0)
 
+    fun formattedUnreadCountFor(uid: String): String = formatUnreadBadge(unreadCountFor(uid))
+
     fun peerUidFor(currentUserId: String): String =
         memberUids.firstOrNull { it != currentUserId } ?: currentUserId
 
@@ -208,6 +221,34 @@ data class Conversation(
         return memberPhotos[peerUid]?.takeIf { it.isNotBlank() }
     }
 }
+
+const val MAX_UNREAD_BADGE_COUNT = 500
+
+fun formatUnreadBadge(count: Int): String =
+    when {
+        count <= 0 -> "0"
+        count > MAX_UNREAD_BADGE_COUNT -> "${MAX_UNREAD_BADGE_COUNT}+"
+        else -> count.toString()
+    }
+
+fun Conversation.isBlockedDirectPeer(currentUserId: String, blockedUids: Set<String>): Boolean =
+    blockedUids.isNotEmpty() &&
+        parsedType == ConversationType.DIRECT &&
+        memberUids.size >= 2 &&
+        peerUidFor(currentUserId) in blockedUids
+
+fun computeTotalUnreadCount(
+    conversations: List<Conversation>,
+    currentUserId: String,
+    blockedUids: Set<String> = emptySet(),
+): Int = conversations
+    .asSequence()
+    .filter {
+        it.parsedType != ConversationType.AI &&
+            !it.isArchivedFor(currentUserId) &&
+            !it.isBlockedDirectPeer(currentUserId, blockedUids)
+    }
+    .sumOf { it.unreadCountFor(currentUserId).coerceAtLeast(0) }
 
 @Keep
 @IgnoreExtraProperties
@@ -251,6 +292,9 @@ data class ChatMessage(
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null,
     @get:Exclude val isPendingSync: Boolean = false,
+    @get:Exclude val localId: String = "",
+    @get:Exclude val syncStatus: SyncStatus = SyncStatus.SENT,
+    @get:Exclude val failureReason: String? = null,
 ) {
     val parsedSenderType: SenderType
         get() = SenderType.fromRaw(senderType)

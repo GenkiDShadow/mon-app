@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -40,6 +41,7 @@ import androidx.compose.material.icons.rounded.CallMade
 import androidx.compose.material.icons.rounded.CallMissed
 import androidx.compose.material.icons.rounded.CallReceived
 import androidx.compose.material.icons.rounded.CameraAlt
+import androidx.compose.material.icons.rounded.ChatBubbleOutline
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
@@ -116,6 +118,7 @@ import com.example.model.FriendRequestStatus
 import com.example.model.UiState
 import com.example.model.UserDirectoryEntry
 import com.example.ui.components.ConversationAvatar
+import com.example.ui.components.ConversationListSkeleton
 import com.example.ui.components.YamiAvatar
 import com.example.ui.theme.YamiEmeraldOnline
 import com.example.ui.theme.YamiErrorRed
@@ -267,56 +270,52 @@ fun InboxScreen(
                 val authDisplayName = remember(currentUserId) {
                     Firebase.auth.currentUser?.displayName
                 }
-                BoxWithConstraints(
+                val totalUnread = remember(conversationsState, currentUserId) {
+                    val list = (conversationsState as? UiState.Success)?.data.orEmpty()
+                    com.example.model.computeTotalUnreadCount(list, currentUserId)
+                }
+                Column(
                     modifier = Modifier
                         .widthIn(max = 960.dp)
                         .fillMaxWidth()
                         .align(Alignment.CenterHorizontally),
                 ) {
-                    val isNarrowScreen = maxWidth < 360.dp
-                    val avatarSize = if (isNarrowScreen) 40.dp else 46.dp
-                    val actionBtnSize = if (isNarrowScreen) 38.dp else 48.dp
-
+                    // Row 1: Account avatar + Brand title + Total unread badge
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = if (isNarrowScreen) 4.dp else 8.dp, vertical = 8.dp),
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
                     ) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.weight(1f),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(14.dp))
+                                .clickable(onClick = onOpenProfileTab)
+                                .padding(horizontal = 4.dp, vertical = 2.dp)
+                                .testTag("profile_button"),
                         ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(avatarSize + 4.dp)
-                                    .clip(CircleShape)
-                                    .clickable(onClick = onOpenProfileTab)
-                                    .testTag("profile_button"),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                YamiAvatar(
-                                    title = currentUserProfile?.displayName?.takeIf { it.isNotBlank() }
-                                        ?: authDisplayName?.takeIf { it.isNotBlank() }
-                                        ?: "Moi",
-                                    photoUrl = currentUserProfile?.photoUrl?.takeIf { it.isNotBlank() }
-                                        ?: authPhotoUrl,
-                                    photoBase64 = currentUserProfile?.photoBase64,
-                                    showOnlineDot = currentUserProfile?.isEffectivelyOnline() == true,
-                                    size = avatarSize,
-                                    modifier = Modifier.border(
-                                        width = 2.dp,
-                                        brush = Brush.linearGradient(listOf(primary, YamiVioletAi)),
-                                        shape = CircleShape,
-                                    ),
-                                )
-                            }
-                            Spacer(modifier = Modifier.width(if (isNarrowScreen) 6.dp else 8.dp))
-                            Column(modifier = Modifier.padding(end = 4.dp)) {
+                            YamiAvatar(
+                                title = currentUserProfile?.displayName?.takeIf { it.isNotBlank() }
+                                    ?: authDisplayName?.takeIf { it.isNotBlank() }
+                                    ?: "Moi",
+                                photoUrl = currentUserProfile?.photoUrl?.takeIf { it.isNotBlank() }
+                                    ?: authPhotoUrl,
+                                photoBase64 = currentUserProfile?.photoBase64,
+                                showOnlineDot = currentUserProfile?.isEffectivelyOnline() == true,
+                                size = 44.dp,
+                                modifier = Modifier.border(
+                                    width = 2.dp,
+                                    brush = Brush.linearGradient(listOf(primary, MaterialTheme.colorScheme.secondary)),
+                                    shape = CircleShape,
+                                ),
+                            )
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Column {
                                 Text(
                                     text = "Yami",
-                                    style = (if (isNarrowScreen) MaterialTheme.typography.titleMedium else MaterialTheme.typography.titleLarge).copy(
+                                    style = MaterialTheme.typography.titleLarge.copy(
                                         color = YamiTextPrimary,
                                         fontWeight = FontWeight.Bold,
                                     ),
@@ -324,7 +323,7 @@ fun InboxScreen(
                                     overflow = TextOverflow.Ellipsis,
                                 )
                                 Text(
-                                    text = "Cloud",
+                                    text = currentUserProfile?.displayName?.takeIf { it.isNotBlank() } ?: "Compte Yami",
                                     style = MaterialTheme.typography.labelSmall.copy(
                                         color = primary,
                                         fontWeight = FontWeight.SemiBold,
@@ -335,74 +334,85 @@ fun InboxScreen(
                             }
                         }
 
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            IconButton(
-                                onClick = { showFriendsSheet = true },
-                                modifier = Modifier.size(actionBtnSize).testTag("inbox_friends_button"),
+                        if (totalUnread > 0) {
+                            Surface(
+                                color = primary.copy(alpha = 0.2f),
+                                shape = RoundedCornerShape(14.dp),
+                                border = BorderStroke(1.dp, primary.copy(alpha = 0.45f)),
+                                modifier = Modifier.testTag("inbox_total_unread_pill"),
                             ) {
-                            BadgedBox(
-                                badge = {
-                                    if (pendingIncomingCount > 0) {
-                                        Badge(containerColor = YamiErrorRed, contentColor = Color.White) {
-                                            Text(
-                                                text = if (pendingIncomingCount > 9) "9+" else pendingIncomingCount.toString(),
-                                            )
-                                        }
-                                    }
-                                },
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.People,
-                                    contentDescription = "Amis et invitations",
-                                    tint = primary,
+                                Text(
+                                    text = "${com.example.model.formatUnreadBadge(totalUnread)} non lu${if (totalUnread > 1) "s" else ""}",
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        color = primary,
+                                        fontWeight = FontWeight.Bold,
+                                    ),
+                                    maxLines = 1,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
                                 )
                             }
                         }
-                        IconButton(
+                    }
+
+                    HorizontalDivider(color = divider.copy(alpha = 0.45f), thickness = 0.5.dp)
+
+                    // Row 2: Evenly spaced actions with icons + clear French labels (>=48dp touch targets)
+                    Row(
+                        horizontalArrangement = Arrangement.SpaceEvenly,
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 6.dp, vertical = 4.dp),
+                    ) {
+                        InboxHeaderActionChip(
+                            icon = Icons.Rounded.People,
+                            label = "Amis",
+                            tint = primary,
+                            badgeCount = pendingIncomingCount,
+                            tag = "inbox_friends_button",
+                            onClick = { showFriendsSheet = true },
+                            modifier = Modifier.weight(1f),
+                        )
+                        InboxHeaderActionChip(
+                            icon = Icons.Rounded.History,
+                            label = "Appels",
+                            tint = primary,
+                            badgeCount = 0,
+                            tag = "inbox_call_history_button",
                             onClick = { showCallHistorySheet = true },
-                            modifier = Modifier.size(actionBtnSize).testTag("inbox_call_history_button"),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.History,
-                                contentDescription = "Historique d'appels",
-                                tint = primary,
-                            )
-                        }
-                        IconButton(
+                            modifier = Modifier.weight(1f),
+                        )
+                        InboxHeaderActionChip(
+                            icon = Icons.Rounded.Key,
+                            label = "Code",
+                            tint = primary,
+                            badgeCount = 0,
+                            tag = "inbox_join_group_code_button",
                             onClick = { showJoinGroupDialog = true },
-                            modifier = Modifier.size(actionBtnSize).testTag("inbox_join_group_code_button"),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Key,
-                                contentDescription = "Rejoindre un groupe par code",
-                                tint = primary,
-                            )
-                        }
-                        IconButton(
+                            modifier = Modifier.weight(1f),
+                        )
+                        InboxHeaderActionChip(
+                            icon = if (showSearchBar) Icons.Rounded.Close else Icons.Rounded.Search,
+                            label = "Chercher",
+                            tint = if (showSearchBar) primary else YamiTextPrimary,
+                            badgeCount = 0,
+                            tag = "inbox_search_button",
                             onClick = {
                                 showSearchBar = !showSearchBar
                                 if (!showSearchBar) viewModel.onSearchQueryChanged("")
                             },
-                            modifier = Modifier.size(actionBtnSize).testTag("inbox_search_button"),
-                        ) {
-                            Icon(
-                                imageVector = if (showSearchBar) Icons.Rounded.Close else Icons.Rounded.Search,
-                                contentDescription = "Rechercher",
-                                tint = YamiTextPrimary,
-                            )
-                        }
-                        IconButton(
+                            modifier = Modifier.weight(1f),
+                        )
+                        InboxHeaderActionChip(
+                            icon = Icons.Rounded.Settings,
+                            label = "Réglages",
+                            tint = primary,
+                            badgeCount = 0,
+                            tag = "inbox_settings_button",
                             onClick = onOpenSettings,
-                            modifier = Modifier.size(actionBtnSize).testTag("inbox_settings_button"),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Settings,
-                                contentDescription = "Paramètres",
-                                tint = primary,
-                            )
-                        }
+                            modifier = Modifier.weight(1f),
+                        )
                     }
-                }
                 }
 
                 AnimatedVisibility(visible = showSearchBar) {
@@ -477,11 +487,6 @@ fun InboxScreen(
                     }
                 }
 
-                AiContactsQuickStrip(
-                    personas = AiPersonas.all,
-                    onSelectPersona = { persona -> viewModel.openAiChat(persona, onOpenConversation) },
-                )
-
                 LazyRow(
                     contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -511,9 +516,7 @@ fun InboxScreen(
 
                 when (val state = conversationsState) {
                     is UiState.Loading -> {
-                        Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
-                            CircularProgressIndicator(color = primary)
-                        }
+                        ConversationListSkeleton()
                     }
                     is UiState.Error -> {
                         Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize().padding(24.dp)) {
@@ -523,11 +526,11 @@ fun InboxScreen(
                     is UiState.Success -> {
                         val filtered = remember(state.data, searchQuery, selectedFilter) {
                             state.data.filter { conv ->
+                                if (conv.parsedType == ConversationType.AI) return@filter false
                                 val matchesFilter = when (selectedFilter) {
                                     InboxFilter.ALL -> true
                                     InboxFilter.DIRECT -> conv.parsedType == ConversationType.DIRECT
                                     InboxFilter.GROUPS -> conv.parsedType == ConversationType.GROUP
-                                    InboxFilter.AI -> conv.parsedType == ConversationType.AI
                                 }
                                 val query = searchQuery.trim().lowercase()
                                 val matchesQuery = query.isEmpty() ||
@@ -556,7 +559,6 @@ fun InboxScreen(
                         if (activeConversations.isEmpty() && archivedConversations.isEmpty()) {
                             EmptyInboxState(
                                 hasSearch = searchQuery.isNotBlank(),
-                                onStartAi = { viewModel.openAiChat(AiPersonas.all.first(), onOpenConversation) },
                                 onStartNewChat = { showNewChatSheet = true },
                             )
                         } else {
@@ -907,56 +909,52 @@ fun InboxScreen(
 }
 
 @Composable
-private fun AiContactsQuickStrip(
-    personas: List<AiPersona>,
-    onSelectPersona: (AiPersona) -> Unit,
+private fun InboxHeaderActionChip(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
+    tint: Color,
+    badgeCount: Int,
+    tag: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.55f))
-            .padding(top = 10.dp, bottom = 10.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
+        modifier = modifier
+            .heightIn(min = 52.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 4.dp, vertical = 6.dp)
+            .testTag(tag),
     ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.padding(horizontal = 16.dp),
+        BadgedBox(
+            badge = {
+                if (badgeCount > 0) {
+                    Badge(containerColor = YamiErrorRed, contentColor = Color.White) {
+                        Text(if (badgeCount > 9) "9+" else badgeCount.toString())
+                    }
+                }
+            },
         ) {
-            Icon(Icons.Rounded.AutoAwesome, contentDescription = null, tint = YamiVioletAi, modifier = Modifier.size(15.dp))
-            Spacer(modifier = Modifier.width(6.dp))
-            Text(
-                text = "Raccourcis IA",
-                style = MaterialTheme.typography.labelMedium.copy(
-                    color = YamiTextSecondary,
-                    fontWeight = FontWeight.SemiBold,
-                ),
+            Icon(
+                imageVector = icon,
+                contentDescription = label,
+                tint = tint,
+                modifier = Modifier.size(21.dp),
             )
         }
-        Spacer(modifier = Modifier.height(10.dp))
-        LazyRow(
-            contentPadding = PaddingValues(horizontal = 16.dp),
-            horizontalArrangement = Arrangement.spacedBy(14.dp),
-        ) {
-            items(personas, key = { it.id }) { persona ->
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    modifier = Modifier
-                        .width(74.dp)
-                        .clip(RoundedCornerShape(14.dp))
-                        .clickable { onSelectPersona(persona) }
-                        .padding(vertical = 4.dp)
-                        .testTag("ai_quick_${persona.id}"),
-                ) {
-                    YamiAvatar(title = persona.name, aiPersona = persona, size = 54.dp)
-                    Spacer(modifier = Modifier.height(6.dp))
-                    Text(
-                        text = persona.name,
-                        style = MaterialTheme.typography.labelSmall.copy(color = YamiTextPrimary),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-            }
-        }
+        Spacer(modifier = Modifier.height(3.dp))
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall.copy(
+                color = YamiTextPrimary,
+                fontWeight = FontWeight.Medium,
+            ),
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
 }
 
@@ -1089,17 +1087,22 @@ private fun ConversationListItem(
                         modifier = Modifier.weight(1f),
                     )
                     if (hasUnread) {
+                        val badgeLabel = com.example.model.formatUnreadBadge(unreadCount)
                         Spacer(modifier = Modifier.width(8.dp))
                         Box(
                             contentAlignment = Alignment.Center,
                             modifier = Modifier
-                                .size(24.dp)
-                                .clip(CircleShape)
+                                .heightIn(min = 24.dp)
+                                .widthIn(min = 24.dp)
+                                .clip(RoundedCornerShape(12.dp))
                                 .background(primary)
+                                .padding(horizontal = if (badgeLabel.length > 2) 7.dp else 4.dp, vertical = 2.dp)
                                 .testTag("unread_badge_${conversation.id}"),
                         ) {
                             Text(
-                                text = if (unreadCount > 99) "99+" else unreadCount.toString(),
+                                text = badgeLabel,
+                                maxLines = 1,
+                                softWrap = false,
                                 style = MaterialTheme.typography.labelSmall.copy(
                                     color = Color.White,
                                     fontWeight = FontWeight.Bold,
@@ -1141,7 +1144,6 @@ private fun ConversationListItem(
 @Composable
 private fun EmptyInboxState(
     hasSearch: Boolean,
-    onStartAi: () -> Unit,
     onStartNewChat: () -> Unit,
 ) {
     val primary = MaterialTheme.colorScheme.primary
@@ -1155,9 +1157,9 @@ private fun EmptyInboxState(
             modifier = Modifier
                 .size(72.dp)
                 .clip(CircleShape)
-                .background(Brush.linearGradient(listOf(primary.copy(alpha = 0.24f), YamiVioletAi.copy(alpha = 0.22f)))),
+                .background(primary.copy(alpha = 0.2f)),
         ) {
-            Icon(Icons.Rounded.AutoAwesome, contentDescription = null, tint = primary, modifier = Modifier.size(34.dp))
+            Icon(Icons.Rounded.ChatBubbleOutline, contentDescription = null, tint = primary, modifier = Modifier.size(34.dp))
         }
         Spacer(modifier = Modifier.height(16.dp))
         Text(
@@ -1167,22 +1169,18 @@ private fun EmptyInboxState(
         Spacer(modifier = Modifier.height(6.dp))
         Text(
             text = if (hasSearch) "Essayez un autre mot-clé."
-            else "Démarrez une discussion ou rejoignez un groupe.",
+            else "Démarrez une discussion avec vos amis ou créez un groupe.",
             style = MaterialTheme.typography.bodyMedium.copy(color = YamiTextSecondary),
         )
         if (!hasSearch) {
             Spacer(modifier = Modifier.height(20.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                Button(
-                    onClick = onStartAi,
-                    colors = ButtonDefaults.buttonColors(containerColor = primary),
-                    shape = RoundedCornerShape(14.dp),
-                ) {
-                    Text("Yami IA", color = Color.White)
-                }
-                OutlinedButton(onClick = onStartNewChat, shape = RoundedCornerShape(14.dp)) {
-                    Text("Nouveau chat", color = primary)
-                }
+            Button(
+                onClick = onStartNewChat,
+                colors = ButtonDefaults.buttonColors(containerColor = primary),
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier.heightIn(min = 48.dp).testTag("empty_new_chat_button"),
+            ) {
+                Text("Nouveau chat", color = Color.White)
             }
         }
     }
@@ -1310,33 +1308,9 @@ private fun NewChatAndGroupSheet(
                 if (selectedTab == 0) {
                     item {
                         Text(
-                            text = "Contacts IA",
-                            style = MaterialTheme.typography.labelMedium.copy(color = YamiVioletAi),
-                            modifier = Modifier.padding(vertical = 6.dp),
-                        )
-                    }
-                    items(AiPersonas.all, key = { "ai_${it.id}" }) { persona ->
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(12.dp))
-                                .clickable { onSelectAiPersona(persona) }
-                                .padding(vertical = 8.dp, horizontal = 6.dp),
-                        ) {
-                            YamiAvatar(title = persona.name, aiPersona = persona, size = 44.dp)
-                            Spacer(modifier = Modifier.width(12.dp))
-                            Column {
-                                Text(persona.name, style = MaterialTheme.typography.titleSmall)
-                                Text(persona.role, style = MaterialTheme.typography.bodySmall.copy(color = YamiTextSecondary))
-                            }
-                        }
-                    }
-                    item {
-                        Text(
                             text = "Utilisateurs Yami",
                             style = MaterialTheme.typography.labelMedium.copy(color = primary),
-                            modifier = Modifier.padding(top = 10.dp, bottom = 6.dp),
+                            modifier = Modifier.padding(vertical = 6.dp),
                         )
                     }
                 }

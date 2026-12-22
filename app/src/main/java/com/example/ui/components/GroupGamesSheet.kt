@@ -129,6 +129,7 @@ fun GroupGamesSheet(
     var selectedGameId by remember { mutableStateOf<String?>(null) }
     var selectedTttGridSize by remember { mutableIntStateOf(3) }
     var selectedChessElo by remember { mutableIntStateOf(1500) }
+    var selectedChessTimeSeconds by remember { mutableIntStateOf(0) }
 
     val primary = MaterialTheme.colorScheme.primary
     val surface = MaterialTheme.colorScheme.surface
@@ -203,21 +204,72 @@ fun GroupGamesSheet(
                         .heightIn(max = 360.dp)
                         .verticalScroll(rememberScrollState()),
                 ) {
+                    Surface(
+                        color = surfaceElevated,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .border(1.dp, YamiEmeraldOnline.copy(alpha = 0.28f), RoundedCornerShape(14.dp)),
+                    ) {
+                        Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+                            Text(
+                                text = "Cadence Échecs (durée par joueur)",
+                                style = MaterialTheme.typography.labelMedium.copy(
+                                    color = YamiTextPrimary,
+                                    fontWeight = FontWeight.SemiBold,
+                                ),
+                            )
+                            Spacer(modifier = Modifier.height(6.dp))
+                            @OptIn(ExperimentalLayoutApi::class)
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                ChessEngine.TIME_CONTROL_PRESETS.forEach { seconds ->
+                                    val label = if (seconds == 0) "Illimité" else "${seconds / 60} min"
+                                    FilterChip(
+                                        selected = selectedChessTimeSeconds == seconds,
+                                        onClick = { selectedChessTimeSeconds = seconds },
+                                        label = { Text(label) },
+                                        colors = FilterChipDefaults.filterChipColors(
+                                            selectedContainerColor = YamiEmeraldOnline.copy(alpha = 0.24f),
+                                            selectedLabelColor = YamiEmeraldOnline,
+                                        ),
+                                        modifier = Modifier.testTag("chess_time_control_$seconds"),
+                                    )
+                                }
+                            }
+                        }
+                    }
                     GameLaunchCard(
                         title = "Échecs Passe-et-Joue",
-                        subtitle = "2 joueurs sur ce téléphone — jouez jusqu'au mat",
+                        subtitle = "2 joueurs sur ce téléphone — ${if (selectedChessTimeSeconds > 0) "${selectedChessTimeSeconds / 60} min/joueur" else "sans limite"}",
                         icon = Icons.Rounded.EmojiEvents,
                         accent = Color(0xFF769656),
                         tag = "create_game_chess_pass_and_play",
-                        onClick = { viewModel.createPassAndPlayChessGame(currentUserName, memberUids) },
+                        onClick = {
+                            viewModel.createPassAndPlayChessGame(
+                                hostName = currentUserName,
+                                memberUids = memberUids,
+                                timeControlSeconds = selectedChessTimeSeconds,
+                            )
+                        },
                     )
                     GameLaunchCard(
                         title = "Échecs en Ligne",
-                        subtitle = "Affrontez un ami à distance sur le plateau 8×8",
+                        subtitle = "Affrontez un ami à distance — ${if (selectedChessTimeSeconds > 0) "${selectedChessTimeSeconds / 60} min/joueur" else "sans limite"}",
                         icon = Icons.Rounded.EmojiEvents,
                         accent = YamiEmeraldOnline,
                         tag = "create_game_chess",
-                        onClick = { viewModel.createGame(GameType.CHESS, currentUserName, memberUids) },
+                        onClick = {
+                            viewModel.createGame(
+                                type = GameType.CHESS,
+                                hostName = currentUserName,
+                                memberUids = memberUids,
+                                chessTimeControlSeconds = selectedChessTimeSeconds,
+                            )
+                        },
                     )
                     Surface(
                         color = surfaceElevated,
@@ -246,6 +298,7 @@ fun GroupGamesSheet(
                                             hostName = currentUserName,
                                             memberUids = memberUids,
                                             eloLevel = selectedChessElo,
+                                            timeControlSeconds = selectedChessTimeSeconds,
                                         )
                                     },
                                     colors = ButtonDefaults.buttonColors(containerColor = YamiVioletAi),
@@ -459,6 +512,7 @@ fun GroupGamesSheet(
                                         viewModel.makeChessMove(activeGame, from, to, promo)
                                     },
                                     onResign = { viewModel.resignChess(activeGame) },
+                                    onTimeout = { timedOutColor -> viewModel.timeoutChess(activeGame, timedOutColor) },
                                     onRematch = { viewModel.rematchChess(activeGame) },
                                     onBackToGames = { selectedGameId = null },
                                 )
@@ -472,6 +526,7 @@ fun GroupGamesSheet(
                                     currentUserId = currentUserId,
                                     onRollDice = { viewModel.rollLudoDice(activeGame) },
                                     onMoveToken = { idx -> viewModel.moveLudoToken(activeGame, idx) },
+                                    onRematch = { viewModel.rematchLudo(activeGame) },
                                 )
                             }
 

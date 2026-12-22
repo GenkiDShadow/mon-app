@@ -42,6 +42,7 @@ class GamesAndAdminRepository(
                 .document(conversationId)
                 .collection("games")
                 .whereArrayContains("memberUids", userId)
+                .limit(30)
                 .snapshots()
                 .map { snapshot ->
                     snapshot.toObjects(
@@ -64,6 +65,7 @@ class GamesAndAdminRepository(
         ticTacToeGridSize: Int = 3,
         chessAiElo: Int = 0,
         chessMode: String = if (chessAiElo > 0) "AI_LOCAL" else "PVP",
+        chessTimeControlSeconds: Int = 0,
     ): Result<String> {
         return try {
             val uid = requireUserId()
@@ -84,6 +86,7 @@ class GamesAndAdminRepository(
                 GameType.CHESS -> ChessEngine.initialChessJson(
                     aiElo = if (isSoloAiChess) chessAiElo else 0,
                     mode = chessMode,
+                    timeControlSeconds = chessTimeControlSeconds,
                 )
                 GameType.UNDERCOVER -> GameEngine.initialUndercoverJson(players)
                 GameType.TIC_TAC_TOE -> GameEngine.initialTicTacToeJson(ticTacToeGridSize)
@@ -131,9 +134,15 @@ class GamesAndAdminRepository(
         currentTurnIndex: Int,
         stateJson: String,
         winnerName: String? = null,
+        expectedTurnIndex: Int? = null,
+        expectedStatus: GameStatus? = null,
     ): Result<Unit> {
         return try {
             requireUserId()
+            val ref = db.collection("conversations")
+                .document(conversationId)
+                .collection("games")
+                .document(gameId)
             val updates = mutableMapOf<String, Any>(
                 "status" to status.name,
                 "playerUids" to playerUids.distinct().take(10),
@@ -147,12 +156,25 @@ class GamesAndAdminRepository(
             } else {
                 updates["winnerName"] = FieldValue.delete()
             }
-            db.collection("conversations")
-                .document(conversationId)
-                .collection("games")
-                .document(gameId)
-                .update(updates)
-                .await()
+            if (expectedTurnIndex != null || expectedStatus != null) {
+                db.runTransaction { tx ->
+                    val snap = tx.get(ref)
+                    if (!snap.exists()) {
+                        throw IllegalStateException("Cette partie n'existe plus.")
+                    }
+                    val remoteStatus = snap.getString("status")
+                    val remoteTurn = snap.getLong("currentTurnIndex")?.toInt() ?: 0
+                    if (expectedStatus != null && remoteStatus != expectedStatus.name) {
+                        throw IllegalStateException("Un autre joueur vient de jouer, plateau actualisé.")
+                    }
+                    if (expectedTurnIndex != null && remoteTurn != expectedTurnIndex) {
+                        throw IllegalStateException("Un autre joueur vient de jouer, plateau actualisé.")
+                    }
+                    tx.update(ref, updates)
+                }.await()
+            } else {
+                ref.update(updates).await()
+            }
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -186,6 +208,7 @@ class GamesAndAdminRepository(
         val path = "app_suggestions"
         emitAll(
             db.collection(path)
+                .limit(100)
                 .snapshots()
                 .map { snapshot ->
                     snapshot.toObjects(

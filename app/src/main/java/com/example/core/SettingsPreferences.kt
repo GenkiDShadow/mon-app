@@ -19,22 +19,51 @@ import java.util.UUID
 private val Context.yamiDataStore by preferencesDataStore(name = "yami_settings")
 
 enum class YamiAccentTheme(val id: String, val label: String) {
-    CYAN("CYAN", "Cyan"),
+    CYAN("CYAN", "Nocturne"),
+    OCEAN("OCEAN", "Océan"),
+    FOREST("FOREST", "Forêt"),
     EMERALD("EMERALD", "Émeraude"),
-    GOLD("GOLD", "Or"),
-    CORAL("CORAL", "Corail");
+    NEON("NEON", "Néon"),
+    SUNSET("SUNSET", "Sunset"),
+    GOLD("GOLD", "Or Royal"),
+    AMETHYST("AMETHYST", "Améthyste");
 
     companion object {
-        fun fromId(id: String?): YamiAccentTheme =
-            entries.firstOrNull { it.id == id } ?: CYAN
+        fun fromId(id: String?): YamiAccentTheme = when (id) {
+            "OCEAN" -> OCEAN
+            "FOREST" -> FOREST
+            "EMERALD" -> EMERALD
+            "NEON" -> NEON
+            "SUNSET", "CORAL" -> SUNSET
+            "GOLD" -> GOLD
+            "AMETHYST" -> AMETHYST
+            else -> CYAN
+        }
 
         val userSelectable: List<YamiAccentTheme>
-            get() = listOf(CYAN, EMERALD, GOLD, CORAL)
+            get() = listOf(CYAN, OCEAN, FOREST, EMERALD, NEON, SUNSET, GOLD, AMETHYST)
+    }
+}
+
+enum class ChatBackgroundStyle(val id: String, val label: String) {
+    DEFAULT("DEFAULT", "Thème"),
+    SLATE("SLATE", "Ardoise"),
+    ABYSS("ABYSS", "Abysses"),
+    PINE("PINE", "Pin sombre"),
+    DUSK("DUSK", "Crépuscule"),
+    BURGUNDY("BURGUNDY", "Bordeaux"),
+    CARBON("CARBON", "Carbone"),
+    LAVENDER("LAVENDER", "Lavande nuit");
+
+    companion object {
+        fun fromId(id: String?): ChatBackgroundStyle =
+            entries.firstOrNull { it.id == id } ?: DEFAULT
     }
 }
 
 data class YamiUserSettings(
     val accentTheme: YamiAccentTheme = YamiAccentTheme.CYAN,
+    val chatBackgroundStyle: ChatBackgroundStyle = ChatBackgroundStyle.DEFAULT,
     val callRingtoneEnabled: Boolean = true,
     val callVibrationEnabled: Boolean = true,
     val backgroundSyncEnabled: Boolean = true,
@@ -49,6 +78,7 @@ class SettingsPreferences(private val context: Context) {
 
     private object Keys {
         val ACCENT_THEME = stringPreferencesKey("accent_theme")
+        val CHAT_BACKGROUND_STYLE = stringPreferencesKey("chat_background_style")
         val CALL_RINGTONE = booleanPreferencesKey("call_ringtone")
         val CALL_VIBRATION = booleanPreferencesKey("call_vibration")
         val BACKGROUND_SYNC_ENABLED = booleanPreferencesKey("background_sync_enabled")
@@ -64,6 +94,7 @@ class SettingsPreferences(private val context: Context) {
     val settingsFlow: Flow<YamiUserSettings> = context.yamiDataStore.data.map { prefs ->
         YamiUserSettings(
             accentTheme = YamiAccentTheme.fromId(prefs[Keys.ACCENT_THEME]),
+            chatBackgroundStyle = ChatBackgroundStyle.fromId(prefs[Keys.CHAT_BACKGROUND_STYLE]),
             callRingtoneEnabled = prefs[Keys.CALL_RINGTONE] ?: true,
             callVibrationEnabled = prefs[Keys.CALL_VIBRATION] ?: true,
             backgroundSyncEnabled = prefs[Keys.BACKGROUND_SYNC_ENABLED] ?: true,
@@ -149,6 +180,12 @@ class SettingsPreferences(private val context: Context) {
     suspend fun setAccentTheme(theme: YamiAccentTheme) {
         context.yamiDataStore.edit { prefs ->
             prefs[Keys.ACCENT_THEME] = theme.id
+        }
+    }
+
+    suspend fun setChatBackgroundStyle(style: ChatBackgroundStyle) {
+        context.yamiDataStore.edit { prefs ->
+            prefs[Keys.CHAT_BACKGROUND_STYLE] = style.id
         }
     }
 

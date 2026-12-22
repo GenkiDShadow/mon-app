@@ -25,6 +25,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CleaningServices
 import androidx.compose.material.icons.rounded.Info
@@ -32,6 +33,7 @@ import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.PersonOutline
 import androidx.compose.material.icons.rounded.Storage
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -51,17 +53,20 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
+import android.content.Intent
+import android.provider.Settings
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.core.ChatBackgroundStyle
 import com.example.core.MediaUtils
 import com.example.core.YamiAccentTheme
-import com.example.ui.theme.YamiCoralPrimary
-import com.example.ui.theme.YamiCyanPrimary
-import com.example.ui.theme.YamiEmeraldPrimary
-import com.example.ui.theme.YamiGoldPrimary
 import com.example.ui.theme.YamiTextPrimary
 import com.example.ui.theme.YamiTextSecondary
+import com.example.ui.theme.chatBackgroundGradient
+import com.example.ui.theme.themePreviewPalette
 import com.example.ui.viewmodel.SettingsViewModel
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -73,7 +78,9 @@ fun SettingsScreen(
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val cacheBytes by viewModel.cacheBytes.collectAsStateWithLifecycle()
     val feedbackMessage by viewModel.feedbackMessage.collectAsStateWithLifecycle()
+    val blockedUsers by viewModel.blockedProfiles.collectAsStateWithLifecycle()
 
+    val context = LocalContext.current
     val primary = MaterialTheme.colorScheme.primary
     val bg = MaterialTheme.colorScheme.background
     val surface = MaterialTheme.colorScheme.surface
@@ -133,51 +140,159 @@ fun SettingsScreen(
                 }
             }
 
-            // 1. Apparence & Couleurs
+            // 1. Apparence, Thèmes & Fond de conversation
             item {
-                SettingsSectionCard(title = "Apparence & Couleurs", icon = Icons.Rounded.Palette) {
+                SettingsSectionCard(title = "Apparence & Thèmes", icon = Icons.Rounded.Palette) {
                     Text(
-                        text = "Choisissez la couleur principale de l'interface :",
+                        text = "Choisissez parmi les 8 thèmes de l'application :",
+                        style = MaterialTheme.typography.bodySmall.copy(color = YamiTextSecondary),
+                    )
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        YamiAccentTheme.userSelectable.chunked(2).forEach { pair ->
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                pair.forEach { theme ->
+                                    val preview = themePreviewPalette(theme)
+                                    val selected = settings.accentTheme == theme
+                                    Column(
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .clip(RoundedCornerShape(14.dp))
+                                            .background(preview.background)
+                                            .border(
+                                                width = if (selected) 2.5.dp else 1.dp,
+                                                color = if (selected) preview.primary else Color.White.copy(alpha = 0.14f),
+                                                shape = RoundedCornerShape(14.dp),
+                                            )
+                                            .clickable { viewModel.setAccentTheme(theme) }
+                                            .padding(10.dp)
+                                            .testTag("theme_swatch_${theme.name.lowercase()}"),
+                                    ) {
+                                        // Mini UI preview showing background, surface card, incoming & outgoing bubbles
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .height(44.dp)
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .background(preview.surface)
+                                                .padding(6.dp),
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(width = 44.dp, height = 10.dp)
+                                                    .clip(RoundedCornerShape(5.dp))
+                                                    .background(Color.White.copy(alpha = 0.24f))
+                                                    .align(Alignment.TopStart),
+                                            )
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(width = 56.dp, height = 13.dp)
+                                                    .clip(RoundedCornerShape(6.dp))
+                                                    .background(
+                                                        Brush.horizontalGradient(
+                                                            listOf(preview.bubbleEnd, preview.primary)
+                                                        )
+                                                    )
+                                                    .align(Alignment.BottomEnd),
+                                            )
+                                            if (selected) {
+                                                Box(
+                                                    contentAlignment = Alignment.Center,
+                                                    modifier = Modifier
+                                                        .size(20.dp)
+                                                        .clip(CircleShape)
+                                                        .background(preview.primary)
+                                                        .align(Alignment.TopEnd),
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Rounded.Check,
+                                                        contentDescription = "Sélectionné",
+                                                        tint = Color.White,
+                                                        modifier = Modifier.size(13.dp),
+                                                    )
+                                                }
+                                            }
+                                        }
+                                        Spacer(modifier = Modifier.height(6.dp))
+                                        Text(
+                                            text = theme.label,
+                                            style = MaterialTheme.typography.labelMedium.copy(
+                                                color = YamiTextPrimary,
+                                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                            ),
+                                            maxLines = 1,
+                                        )
+                                    }
+                                }
+                                if (pair.size == 1) {
+                                    Spacer(modifier = Modifier.weight(1f))
+                                }
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(14.dp))
+                    HorizontalDivider(color = divider.copy(alpha = 0.5f))
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    Text(
+                        text = "Fond des conversations :",
                         style = MaterialTheme.typography.bodySmall.copy(color = YamiTextSecondary),
                     )
                     Spacer(modifier = Modifier.height(10.dp))
                     FlowRow(
-                        horizontalArrangement = Arrangement.SpaceEvenly,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                         modifier = Modifier.fillMaxWidth(),
                     ) {
-                        YamiAccentTheme.userSelectable.forEach { theme ->
-                            val swatchColor = when (theme) {
-                                YamiAccentTheme.CYAN -> YamiCyanPrimary
-                                YamiAccentTheme.EMERALD -> YamiEmeraldPrimary
-                                YamiAccentTheme.GOLD -> YamiGoldPrimary
-                                YamiAccentTheme.CORAL -> YamiCoralPrimary
-                            }
-                            val selected = settings.accentTheme == theme
+                        ChatBackgroundStyle.entries.forEach { bgStyle ->
+                            val (topC, botC) = chatBackgroundGradient(bgStyle, bg)
+                            val selected = settings.chatBackgroundStyle == bgStyle
                             Column(
                                 horizontalAlignment = Alignment.CenterHorizontally,
                                 modifier = Modifier
+                                    .width(72.dp)
                                     .clip(RoundedCornerShape(12.dp))
-                                    .clickable { viewModel.setAccentTheme(theme) }
-                                    .padding(6.dp)
-                                    .testTag("theme_swatch_${theme.name.lowercase()}"),
+                                    .clickable { viewModel.setChatBackgroundStyle(bgStyle) }
+                                    .padding(vertical = 4.dp, horizontal = 2.dp)
+                                    .testTag("chat_bg_swatch_${bgStyle.name.lowercase()}"),
                             ) {
                                 Box(
                                     contentAlignment = Alignment.Center,
                                     modifier = Modifier
-                                        .size(44.dp)
+                                        .size(48.dp)
                                         .clip(CircleShape)
-                                        .background(swatchColor)
-                                        .border(if (selected) 3.dp else 0.dp, Color.White, CircleShape),
+                                        .background(Brush.verticalGradient(listOf(topC, botC)))
+                                        .border(
+                                            width = if (selected) 2.5.dp else 1.dp,
+                                            color = if (selected) primary else Color.White.copy(alpha = 0.2f),
+                                            shape = CircleShape,
+                                        ),
                                 ) {
                                     if (selected) {
-                                        Icon(Icons.Rounded.Check, contentDescription = "Sélectionné", tint = Color.White)
+                                        Icon(
+                                            imageVector = Icons.Rounded.Check,
+                                            contentDescription = "Sélectionné",
+                                            tint = Color.White,
+                                            modifier = Modifier.size(20.dp),
+                                        )
                                     }
                                 }
                                 Spacer(modifier = Modifier.height(4.dp))
                                 Text(
-                                    text = theme.label.substringBefore(" "),
-                                    style = MaterialTheme.typography.labelSmall.copy(color = YamiTextPrimary),
+                                    text = bgStyle.label,
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        color = if (selected) primary else YamiTextSecondary,
+                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                                    ),
+                                    maxLines = 1,
                                 )
                             }
                         }
@@ -206,11 +321,28 @@ fun SettingsScreen(
                     HorizontalDivider(color = divider.copy(alpha = 0.5f))
                     SettingsToggleRow(
                         label = "Service & appels en arrière-plan",
-                        subtitle = "Reçoit les messages, réponses directes et sonneries hors de l'application",
+                        subtitle = "Actif dès le démarrage avec vérif intelligente 10s (logo noir Yami)",
                         checked = settings.backgroundSyncEnabled,
                         onCheckedChange = viewModel::setBackgroundSyncEnabled,
                         tag = "toggle_background_sync",
                     )
+                    Spacer(modifier = Modifier.height(10.dp))
+                    OutlinedButton(
+                        onClick = {
+                            runCatching {
+                                context.startActivity(
+                                    Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+                                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                )
+                            }
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("battery_optimization_button"),
+                    ) {
+                        Text("Autoriser l'exécution sans restriction batterie")
+                    }
                 }
             }
 
@@ -269,6 +401,85 @@ fun SettingsScreen(
                             Icon(Icons.Rounded.CleaningServices, contentDescription = null, tint = primary, modifier = Modifier.size(16.dp))
                             Spacer(modifier = Modifier.width(6.dp))
                             Text("Vider le cache", color = primary)
+                        }
+                    }
+                }
+            }
+
+            // 3b. Liste noire
+            item(key = "blocklist_section") {
+                SettingsSectionCard(
+                    title = if (blockedUsers.isEmpty()) "Liste noire" else "Liste noire (${blockedUsers.size})",
+                    icon = Icons.Rounded.Block,
+                ) {
+                    if (blockedUsers.isEmpty()) {
+                        Text(
+                            text = "Aucune personne bloquée pour le moment. Bloquez un contact depuis le menu d'une discussion privée.",
+                            style = MaterialTheme.typography.bodySmall.copy(color = YamiTextSecondary),
+                            modifier = Modifier.testTag("blocklist_empty_text"),
+                        )
+                    } else {
+                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            blockedUsers.forEachIndexed { index, entry ->
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("blocked_user_row_${entry.uid}"),
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier.weight(1f).padding(end = 10.dp),
+                                    ) {
+                                        Box(
+                                            contentAlignment = Alignment.Center,
+                                            modifier = Modifier
+                                                .size(40.dp)
+                                                .clip(CircleShape)
+                                                .background(MaterialTheme.colorScheme.error.copy(alpha = 0.16f)),
+                                        ) {
+                                            Text(
+                                                text = entry.displayName.firstOrNull()?.uppercase() ?: "?",
+                                                style = MaterialTheme.typography.titleSmall.copy(
+                                                    color = MaterialTheme.colorScheme.error,
+                                                    fontWeight = FontWeight.Bold,
+                                                ),
+                                            )
+                                        }
+                                        Spacer(modifier = Modifier.width(10.dp))
+                                        Column {
+                                            Text(
+                                                text = entry.displayName,
+                                                style = MaterialTheme.typography.bodyMedium.copy(
+                                                    color = YamiTextPrimary,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                ),
+                                                maxLines = 1,
+                                            )
+                                            if (entry.handle.isNotBlank()) {
+                                                Text(
+                                                    text = entry.handle,
+                                                    style = MaterialTheme.typography.labelSmall.copy(color = YamiTextSecondary),
+                                                    maxLines = 1,
+                                                )
+                                            }
+                                        }
+                                    }
+                                    OutlinedButton(
+                                        onClick = { viewModel.unblockUser(entry.uid) },
+                                        shape = RoundedCornerShape(12.dp),
+                                        modifier = Modifier
+                                            .heightIn(min = 48.dp)
+                                            .testTag("unblock_user_${entry.uid}"),
+                                    ) {
+                                        Text("Débloquer", color = primary)
+                                    }
+                                }
+                                if (index < blockedUsers.lastIndex) {
+                                    HorizontalDivider(color = divider.copy(alpha = 0.45f))
+                                }
+                            }
                         }
                     }
                 }
